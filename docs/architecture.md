@@ -171,8 +171,9 @@ checkpoint in the `dictation_jobs` table before the next step starts.
    checkpoint records the length of the WAV's samples, then `transcribing`. The
    recorder owner thread ends a recording at **Stop recording after**, whatever
    started it, with the same tail. Esc discards the recording at once instead
-   and kills its ffmpeg. A recording longer than 5 s waits in Recovery as
-   `cancelled`, with its audio, for 24 hours; a shorter one is deleted with its audio
+   and kills its ffmpeg. A recording longer than 5 s is kept as
+   `cancelled`, with its audio, for 24 hours, and History lists it under its
+   cancelled recordings instead of Recovery; a shorter one is deleted with its audio
    unless **Keep audio recordings** is on. If the recorder exits by itself, or the
    microphone delivers no audio for 3 s, the recording is kept in Recovery and not
    transcribed.

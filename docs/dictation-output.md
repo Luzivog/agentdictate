@@ -196,9 +196,12 @@ Recovery lives in the **History** page. **Transcribe again** and **Paste again**
 the text to the clipboard instead of pasting, because AgentDictate's own window has
 the focus. Press Ctrl+V where you want it. An item nobody retries or deletes expires
 7 days after it last changed, with its audio unless **Keep audio recordings** is on;
-each item says when. A recording longer
-than 5 seconds that you cancelled with Esc also waits there, as **Cancelled —
-transcribe anyway?**, for 24 hours.
+each item says when.
+
+A recording longer than 5 seconds that you cancelled with Esc is not a failure, so it
+stays out of Recovery. History keeps it for 24 hours behind one line, such as "3
+cancelled recordings · kept for a day": **Show** lists them, **Transcribe** copies the
+text like a Recovery retry, and **Delete** removes the recording at once.
 
 ## Evaluate a change
 

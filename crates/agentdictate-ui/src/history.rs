@@ -41,21 +41,24 @@ pub fn format_expiry<Tz: TimeZone>(expires_at: DateTime<Utc>, now: &DateTime<Tz>
     }
 }
 
-/// What a Recovery item needs, which decides its label and its button.
+/// What a saved recording needs, which decides its button and where History
+/// lists it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoveryStage {
     Transcription,
     Delivery,
     /// Discarded with Esc; transcribing it anyway is the user's choice.
+    /// History lists it under cancelled recordings, not under Recovery.
     Cancelled,
 }
 
 impl RecoveryStage {
+    /// What a Recovery row says when its item has no reason of its own.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Transcription => "Needs transcription",
             Self::Delivery => "Ready to paste",
-            Self::Cancelled => "Cancelled — transcribe anyway?",
+            Self::Cancelled => "Cancelled",
         }
     }
 
@@ -74,7 +77,10 @@ pub struct RecoveryItemViewModel {
     pub stage: RecoveryStage,
     pub captured_at: String,
     pub duration: String,
-    pub error: String,
+    /// Why the item is in Recovery, such as "Couldn't reach OpenAI".
+    pub reason: String,
+    /// What to do about it, when its failure is typed.
+    pub advice: Option<String>,
     pub transcript_preview: Option<String>,
     /// When the item is deleted unless the user acts, such as "Expires in
     /// 7 days".
@@ -96,14 +102,17 @@ impl RecoveryItemViewModel {
             _ if has_text && entry.delivery_ambiguous => RecoveryStage::Delivery,
             _ => RecoveryStage::Transcription,
         };
+        let reason = crate::recovery_reason(entry.failure, entry.error_message.as_deref());
+        let advice = reason.as_ref().and_then(|reason| reason.advice);
         Self {
+            advice: advice.map(str::to_owned),
             expires: Some(format_expiry(entry.expires_at, now)),
             ..Self::new(
                 entry.job_id.to_string(),
                 stage,
                 format_history_time(entry.updated_at, now),
                 format_duration_clock(entry.duration_seconds),
-                crate::recovery_reason(entry.failure, entry.error_message.as_deref()),
+                reason.map_or_else(|| stage.label().to_owned(), |reason| reason.headline),
                 has_text.then(|| entry.final_text.clone()),
             )
         }
@@ -114,7 +123,7 @@ impl RecoveryItemViewModel {
         stage: RecoveryStage,
         captured_at: impl Into<String>,
         duration: impl Into<String>,
-        error: impl Into<String>,
+        reason: impl Into<String>,
         transcript_preview: Option<String>,
     ) -> Self {
         Self {
@@ -122,7 +131,8 @@ impl RecoveryItemViewModel {
             stage,
             captured_at: captured_at.into(),
             duration: duration.into(),
-            error: error.into(),
+            reason: reason.into(),
+            advice: None,
             transcript_preview,
             expires: None,
         }
@@ -238,7 +248,11 @@ pub struct HistoryViewModel {
     pub transcript_count: u64,
     pub search: String,
     pub has_more: bool,
+    /// Failed dictations, which need the user.
     pub recovery: RecoveryViewModel,
+    /// Recordings discarded with Esc and kept for a day. They are not
+    /// failures, so they stay out of `recovery` and its count.
+    pub cancelled: Vec<RecoveryItemViewModel>,
     pub transcripts: Vec<TranscriptViewModel>,
 }
 
@@ -249,7 +263,18 @@ impl HistoryViewModel {
             search: String::new(),
             has_more: false,
             recovery: RecoveryViewModel::from_item_count(recoverable_recording_count),
+            cancelled: Vec::new(),
             transcripts: Vec::new(),
+        }
+    }
+
+    /// The one line History folds the cancelled recordings into, or `None`
+    /// without any.
+    pub fn cancelled_summary(&self) -> Option<String> {
+        match self.cancelled.len() {
+            0 => None,
+            1 => Some("1 cancelled recording · kept for a day".to_owned()),
+            count => Some(format!("{count} cancelled recordings · kept for a day")),
         }
     }
 
@@ -277,6 +302,8 @@ impl HistoryViewModel {
         )
     }
 
+    /// Splits `recovery_items` into the cancelled recordings and the failed
+    /// dictations Recovery lists.
     pub fn from_page(
         recovery_items: Vec<RecoveryItemViewModel>,
         transcripts: Vec<TranscriptViewModel>,
@@ -284,11 +311,15 @@ impl HistoryViewModel {
         search: String,
         has_more: bool,
     ) -> Self {
+        let (cancelled, failed) = recovery_items
+            .into_iter()
+            .partition(|item| item.stage == RecoveryStage::Cancelled);
         Self {
             transcript_count,
             search,
             has_more,
-            recovery: RecoveryViewModel::from_items(recovery_items),
+            recovery: RecoveryViewModel::from_items(failed),
+            cancelled,
             transcripts,
         }
     }

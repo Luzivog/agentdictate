@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use agentdictate_core::{
     AppSnapshot, DesktopReadiness, DictationNotice, FailureKind, HotkeyReadiness, JobId, JobStage,
-    MissingTool, Readiness, RecordingMode, Settings, Workflow, WorkflowError, WorkflowPhase,
-    WorkflowSignal, WorkflowSnapshot,
+    MissingTool, Readiness, RecordingMode, RecoverySnapshot, Settings, Workflow, WorkflowError,
+    WorkflowPhase, WorkflowSignal, WorkflowSnapshot,
 };
 use agentdictate_runtime::{
     Deliverer, DeliveryDisposition, DeliveryGate, DeliveryGateError, DeliveryMethod, ExternalError,
@@ -479,7 +479,9 @@ where
         transcriber: T,
         deliverer: D,
     ) -> Self {
-        let recoverable_count = runtime.recoveries().map_or(0, |entries| entries.len());
+        let recoverable_count = runtime
+            .recoveries()
+            .map_or(0, |entries| attention_count(&entries));
         let status = Arc::new(DaemonStatus::new(settings.recording_mode));
         Self {
             runtime,
@@ -1493,7 +1495,7 @@ where
     }
 
     fn attention_recovery_count(&self) -> Result<usize, RuntimeError> {
-        Ok(self.runtime.recoveries()?.len())
+        Ok(attention_count(&self.runtime.recoveries()?))
     }
 
     /// The workflow's end after a failed step, from the job as stored:
@@ -1574,6 +1576,15 @@ where
             }
         }
     }
+}
+
+/// How many saved recordings need the user. One cancelled with Esc is kept
+/// in case they change their mind; it is not a failure and is not counted.
+fn attention_count(recoveries: &[RecoverySnapshot]) -> usize {
+    recoveries
+        .iter()
+        .filter(|recovery| recovery.stage != JobStage::Cancelled)
+        .count()
 }
 
 /// Ends the workflow with `job` kept for Recovery, as stored; `fallback`

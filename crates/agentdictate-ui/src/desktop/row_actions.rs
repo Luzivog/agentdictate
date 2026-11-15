@@ -1,5 +1,8 @@
-use gpui::{Context, SharedString, prelude::*};
-use gpui_component::{Sizable, button::Button};
+use gpui::{Context, SharedString, prelude::*, px};
+use gpui_component::{
+    Sizable,
+    button::{Button, ButtonVariants},
+};
 
 use crate::{WorkspaceAction, action::action_button};
 
@@ -47,6 +50,43 @@ pub(super) fn delete_button(
         .debug_selector(move || rendered_selector)
         .small()
         .label(if pending { CONFIRM_DELETE_LABEL } else { label })
+        .on_click(cx.listener(move |shell, _, _, cx| {
+            shell.request_destructive_action(action.clone(), cx);
+            cx.notify();
+        }))
+}
+
+/// Wide enough for "Delete" and "Confirm", so the second click lands where
+/// the first did and the buttons beside it stay put.
+pub(super) const ROW_DELETE_WIDTH: f32 = 72.0;
+
+/// A History row's Delete. It deletes on its second click: the first turns
+/// it into a red "Confirm" of the same width, with a `confirm-` selector
+/// prefix, and moving the pointer off it turns it back.
+pub(super) fn row_delete_button(
+    action: WorkspaceAction,
+    pending_destructive_action: Option<&WorkspaceAction>,
+    cx: &mut Context<SettingsShell>,
+) -> Button {
+    let selector = action.selector();
+    let pending = pending_destructive_action == Some(&action);
+    let rendered_selector = if pending {
+        format!("confirm-{selector}")
+    } else {
+        selector.clone()
+    };
+    let left_action = action.clone();
+    action_button(SharedString::from(selector))
+        .debug_selector(move || rendered_selector)
+        .small()
+        .w(px(ROW_DELETE_WIDTH))
+        .label(if pending { "Confirm" } else { "Delete" })
+        .when(pending, Button::danger)
+        .on_hover(cx.listener(move |shell, hovered: &bool, _, cx| {
+            if !hovered {
+                shell.cancel_destructive_action(&left_action, cx);
+            }
+        }))
         .on_click(cx.listener(move |shell, _, _, cx| {
             shell.request_destructive_action(action.clone(), cx);
             cx.notify();

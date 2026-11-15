@@ -592,9 +592,18 @@ fn deleting_recoverable_audio_requires_an_explicit_second_click(cx: &mut TestApp
         }),
     );
 
+    let delete = harness.bounds("history-delete-recovery-job-42");
+    let retry = harness.bounds("history-retry-recovery-job-42");
     harness.click("history-delete-recovery-job-42");
     assert!(actions.lock().expect("action lock").is_empty());
-    harness.click("confirm-history-delete-recovery-job-42");
+    // The second click lands where the first did, and nothing else moved.
+    assert_eq!(
+        harness.bounds("confirm-history-delete-recovery-job-42"),
+        delete
+    );
+    assert_eq!(harness.bounds("history-retry-recovery-job-42"), retry);
+    assert!(!harness.has("workspace-feedback"));
+    harness.click_direct("confirm-history-delete-recovery-job-42");
 
     assert_eq!(
         *actions.lock().expect("action lock"),
@@ -605,17 +614,47 @@ fn deleting_recoverable_audio_requires_an_explicit_second_click(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn leaving_a_route_clears_its_destructive_confirmation_guidance(cx: &mut TestAppContext) {
+fn moving_off_a_row_delete_button_takes_back_its_first_click(cx: &mut TestAppContext) {
+    let (mut harness, actions) = open_history_recording_actions(
+        cx,
+        vec![TranscriptViewModel::new(
+            41,
+            "Today 14:18",
+            "A private note.",
+            3,
+            "0:02",
+        )],
+    );
+
+    harness.click("history-delete-transcript-41");
+    assert!(harness.has("confirm-history-delete-transcript-41"));
+    harness.move_to("history-search-input");
+    harness.cx.run_until_parked();
+
+    assert!(!harness.has("confirm-history-delete-transcript-41"));
+    assert!(harness.has("history-delete-transcript-41"));
+    assert!(actions.lock().expect("action lock").is_empty());
+}
+
+/// A cancelled recording as History reads it.
+fn cancelled_recording(id: &'static str) -> RecoveryItemViewModel {
+    RecoveryItemViewModel::new(
+        id,
+        RecoveryStage::Cancelled,
+        "Today 09:32",
+        "0:43",
+        "Cancelled",
+        None,
+    )
+}
+
+#[gpui::test]
+fn cancelled_recordings_wait_in_one_folded_line_and_delete_in_one_click(cx: &mut TestAppContext) {
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let captured_actions = Arc::clone(&actions);
     let model = ShellViewModel::new(Route::History).with_workspace(WorkspaceViewModel {
         history: history(
-            vec![RecoveryItemViewModel::new(
-                "job-42",
-                RecoveryStage::Transcription,
-                "Today, 14:32",
-                "2m 08s",
-                "Network unavailable",
-                None,
-            )],
+            vec![cancelled_recording("job-1"), cancelled_recording("job-2")],
             Vec::new(),
         ),
         ..WorkspaceViewModel::default()
@@ -625,16 +664,136 @@ fn leaving_a_route_clears_its_destructive_confirmation_guidance(cx: &mut TestApp
         cx,
         size(px(1_100.), px(780.)),
         model,
+        Arc::new(move |action| {
+            captured_actions.lock().expect("action lock").push(action);
+            Ok(refreshed.clone())
+        }),
+    );
+
+    // Cancelling is not a failure: no Recovery section, and no rows yet.
+    assert!(!harness.has("history-recovery-section"));
+    assert!(harness.has("history-cancelled-summary"));
+    assert!(!harness.has("history-cancelled-item-job-1"));
+
+    let toggle = harness.bounds("history-cancelled-toggle");
+    harness.click("history-cancelled-toggle");
+
+    assert_eq!(harness.bounds("history-cancelled-toggle"), toggle);
+    assert!(harness.has("history-cancelled-item-job-1"));
+    assert!(harness.has("history-cancelled-item-job-2"));
+
+    harness.click("history-retry-recovery-job-1");
+    harness.click("history-delete-recovery-job-2");
+
+    assert_eq!(
+        *actions.lock().expect("action lock"),
+        vec![
+            WorkspaceAction::RetryRecovery {
+                id: "job-1".to_owned(),
+                stage: RecoveryStage::Cancelled,
+            },
+            WorkspaceAction::DeleteRecovery {
+                id: "job-2".to_owned(),
+            },
+        ]
+    );
+
+    harness.click("history-cancelled-toggle");
+    assert!(!harness.has("history-cancelled-item-job-1"));
+}
+
+#[gpui::test]
+fn a_retry_marks_the_transcript_it_added_as_copied(cx: &mut TestAppContext) {
+    let earlier = TranscriptViewModel::new(41, "Today 14:18", "An earlier note.", 3, "0:02");
+    let model = ShellViewModel::new(Route::History).with_workspace(WorkspaceViewModel {
+        history: history(vec![cancelled_recording("job-1")], vec![earlier.clone()]),
+        ..WorkspaceViewModel::default()
+    });
+    let refreshed = WorkspaceViewModel {
+        history: history(
+            Vec::new(),
+            vec![
+                TranscriptViewModel::new(42, "Today 14:32", "The rescued words.", 3, "0:43"),
+                earlier,
+            ],
+        ),
+        ..WorkspaceViewModel::default()
+    };
+    let mut harness = Harness::open_model_with_actions(
+        cx,
+        size(px(1_100.), px(780.)),
+        model,
         Arc::new(move |_| Ok(refreshed.clone())),
     );
 
-    harness.click("history-delete-recovery-job-42");
-    harness.bounds("workspace-feedback");
+    harness.click("history-cancelled-toggle");
+    harness.click("history-retry-recovery-job-1");
 
+    // The new transcript's own button says the text is on the clipboard.
+    assert!(harness.has("copied-history-copy-transcript-42"));
+    assert!(harness.has("history-copy-transcript-41"));
+    assert!(!harness.has("workspace-feedback"));
+}
+
+#[gpui::test]
+fn a_row_says_on_itself_why_its_action_did_not_happen(cx: &mut TestAppContext) {
+    let model = ShellViewModel::new(Route::History).with_workspace(WorkspaceViewModel {
+        history: history(
+            vec![cancelled_recording("job-1")],
+            vec![TranscriptViewModel::new(
+                41,
+                "Today 14:18",
+                "A private note.",
+                3,
+                "0:02",
+            )],
+        ),
+        ..WorkspaceViewModel::default()
+    });
+    let mut harness = Harness::open_model_with_actions(
+        cx,
+        size(px(1_100.), px(780.)),
+        model,
+        Arc::new(|_| Err("AgentDictate is recording".into())),
+    );
+    harness.click("history-cancelled-toggle");
+    let cancelled = harness.bounds("history-cancelled-item-job-1");
+    let transcript = harness.bounds("history-transcript-item-41");
+
+    harness.click("history-retry-recovery-job-1");
+
+    assert!(harness.has("history-cancelled-problem-job-1"));
+    assert!(!harness.has("workspace-feedback"));
+    assert_eq!(harness.bounds("history-cancelled-item-job-1"), cancelled);
+
+    harness.click("history-copy-transcript-41");
+
+    // Each row holds only its own problem, and neither row moved.
+    assert!(harness.has("history-transcript-problem-41"));
+    assert!(!harness.has("history-cancelled-problem-job-1"));
+    assert!(!harness.has("workspace-feedback"));
+    assert_eq!(harness.bounds("history-transcript-item-41"), transcript);
+}
+
+#[gpui::test]
+fn leaving_a_route_clears_its_destructive_confirmation_guidance(cx: &mut TestAppContext) {
+    let mut harness = Harness::open_model_with_actions(
+        cx,
+        size(px(1_100.), px(780.)),
+        ShellViewModel::new(Route::Settings),
+        Arc::new(|_| Ok(WorkspaceViewModel::default())),
+    );
+
+    harness.scroll_to("settings-delete-all-history");
+    harness.click("settings-delete-all-history");
+    harness.bounds("settings-feedback");
+
+    harness.click(Route::History.navigation_id());
     harness.click(Route::Settings.navigation_id());
 
     assert_eq!(harness.active_route(), Route::Settings);
     assert!(!harness.has("settings-feedback"));
+    assert!(!harness.has("confirm-settings-delete-all-history"));
 }
 
 #[gpui::test]
@@ -1131,21 +1290,21 @@ fn deleting_a_transcript_asks_to_confirm_delete_first(cx: &mut TestAppContext) {
         )],
     );
 
+    let delete = harness.bounds("history-delete-transcript-41");
+    let row = harness.bounds("history-transcript-item-41");
     harness.click("history-delete-transcript-41");
 
     assert!(actions.lock().expect("action lock").is_empty());
-    assert!(harness.has("confirm-history-delete-transcript-41"));
-    let guidance = harness.shell.read_with(harness.cx, |shell, _| {
-        shell
-            .route_feedback_for_test(Route::History)
-            .map(str::to_owned)
-    });
+    // The button asks for its second click in place: no notice above the
+    // list moves the row from under the pointer.
     assert_eq!(
-        guidance.as_deref(),
-        Some("Click Confirm delete to delete it permanently, or continue elsewhere to cancel.")
+        harness.bounds("confirm-history-delete-transcript-41"),
+        delete
     );
+    assert_eq!(harness.bounds("history-transcript-item-41"), row);
+    assert!(!harness.has("workspace-feedback"));
 
-    harness.click("confirm-history-delete-transcript-41");
+    harness.click_direct("confirm-history-delete-transcript-41");
 
     assert_eq!(
         actions.lock().expect("action lock").as_slice(),

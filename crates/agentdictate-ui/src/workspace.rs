@@ -17,12 +17,39 @@ pub enum WorkspaceAction {
     SelectUsagePeriod(UsagePeriod),
 }
 
+/// The History row an action was started from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryRow {
+    /// A saved recording, by job id: a Recovery item or a cancelled recording.
+    Recording(String),
+    Transcript(i64),
+}
+
 impl WorkspaceAction {
+    /// The History row this action belongs to, which is where History shows
+    /// what went wrong with it.
+    pub fn row(&self) -> Option<HistoryRow> {
+        match self {
+            Self::RetryRecovery { id, .. } | Self::DeleteRecovery { id } => {
+                Some(HistoryRow::Recording(id.clone()))
+            }
+            Self::CopyTranscript { id } | Self::DeleteTranscript { id } => {
+                Some(HistoryRow::Transcript(*id))
+            }
+            Self::ClearHistory
+            | Self::SearchHistory { .. }
+            | Self::LoadMoreHistory
+            | Self::SelectUsagePeriod(_) => None,
+        }
+    }
+
     /// What to tell the user once this action succeeds, if anything.
     pub const fn success_feedback(&self) -> Option<&'static str> {
         match self {
-            // Recovery never pastes: its buttons sit in this window, which
-            // has the focus, so it only copies and the user pastes.
+            // A retry never pastes: its button sits in this window, which
+            // has the focus, so it only copies and the user pastes. History
+            // says so with this only when the new transcript, whose Copy
+            // button would read "Copied ✓", is not on screen.
             Self::RetryRecovery { .. } => Some("Copied — press Ctrl+V where you want it"),
             // Deleting all history happens in Settings, which has no list
             // to show the result.

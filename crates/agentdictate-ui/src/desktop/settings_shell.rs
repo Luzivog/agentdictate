@@ -3,7 +3,7 @@ use std::{collections::HashSet, time::Duration};
 use gpui::{AppContext, Context, Entity, ScrollHandle, Task, Window};
 use gpui_component::input::{InputEvent, InputState};
 
-use crate::{Route, ShellViewModel, ThemeTokens, WorkspaceAction, WorkspaceActionSink};
+use crate::{HistoryRow, Route, ShellViewModel, ThemeTokens, WorkspaceAction, WorkspaceActionSink};
 
 use super::{
     SettingsShell, WindowSinks,
@@ -40,7 +40,8 @@ impl ShortcutCapture {
 
 pub(super) struct WorkspaceActionState {
     pub(super) sink: WorkspaceActionSink,
-    pub(super) in_flight: bool,
+    /// The action waiting for the daemon's answer, if any.
+    pub(super) in_flight: Option<WorkspaceAction>,
     pub(super) history_lane: HistoryActionLane,
 }
 
@@ -54,6 +55,11 @@ pub(super) struct RouteUiState {
     pub(super) entries: [RouteUiEntry; Route::ALL.len()],
     pub(super) history_search_input: Entity<InputState>,
     pub(super) pending_destructive_action: Option<WorkspaceAction>,
+    /// Why the last action on a History row did not happen. History shows it
+    /// on that row, so nothing above the row moves.
+    pub(super) history_row_problem: Option<(HistoryRow, String)>,
+    /// Whether History lists its cancelled recordings.
+    pub(super) cancelled_expanded: bool,
     pub(super) overview_recent_expanded: bool,
     /// History rows showing their whole transcript.
     pub(super) expanded_transcripts: HashSet<i64>,
@@ -149,6 +155,8 @@ impl SettingsShell {
             entries: std::array::from_fn(|_| RouteUiEntry::default()),
             history_search_input,
             pending_destructive_action: None,
+            history_row_problem: None,
+            cancelled_expanded: false,
             overview_recent_expanded: false,
             expanded_transcripts: HashSet::new(),
             fix_word: None,
@@ -162,7 +170,7 @@ impl SettingsShell {
             settings,
             workspace_actions: WorkspaceActionState {
                 sink: actions,
-                in_flight: false,
+                in_flight: None,
                 history_lane: HistoryActionLane::default(),
             },
             routes,
@@ -194,6 +202,12 @@ impl SettingsShell {
         } else {
             self.routes.expanded_transcripts.insert(id);
         }
+        cx.notify();
+    }
+
+    /// Lists History's cancelled recordings, or folds them back into one line.
+    pub(super) fn toggle_cancelled_recordings(&mut self, cx: &mut Context<Self>) {
+        self.routes.cancelled_expanded = !self.routes.cancelled_expanded;
         cx.notify();
     }
 
@@ -232,6 +246,7 @@ impl SettingsShell {
         let previous_route = self.model.active_route;
         self.model.select_route(route);
         self.routes.pending_destructive_action = None;
+        self.routes.history_row_problem = None;
         self.routes.words.reset();
         self.clear_route_feedback_for(previous_route);
         self.settings.error = None;

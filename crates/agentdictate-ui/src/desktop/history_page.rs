@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use agentdictate_core::HISTORY_CONTINUATION_PAGE_SIZE;
 use gpui::{Context, Entity, SharedString, prelude::*, px};
 use gpui_component::{
-    Sizable,
-    button::Button,
+    Disableable, Sizable,
+    button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
     v_flex,
@@ -13,18 +13,21 @@ use gpui_component::{
 use crate::action::action_button;
 
 use crate::{
-    HistoryViewModel, RecoveryItemViewModel, ThemeTokens, TranscriptViewModel, WorkspaceAction,
+    HistoryRow, HistoryViewModel, RecoveryItemViewModel, ThemeTokens, TranscriptViewModel,
+    WorkspaceAction,
 };
 
 use super::{
     SettingsShell, gpui_color,
-    row_actions::{copy_button, delete_button},
+    row_actions::{ROW_DELETE_WIDTH, copy_button, row_delete_button},
     shell_render::workspace_feedback,
     single_line::single_line_clip,
     words_actions::FixWordForm,
 };
 
 const RECOVERY_ROW_HEIGHT: f32 = 58.0;
+const CANCELLED_SUMMARY_HEIGHT: f32 = 36.0;
+const CANCELLED_ROW_HEIGHT: f32 = 44.0;
 const TRANSCRIPT_ROW_HEIGHT: f32 = 50.0;
 
 pub(super) struct HistoryPageModel {
@@ -32,6 +35,12 @@ pub(super) struct HistoryPageModel {
     pub(super) search_input: Entity<InputState>,
     pub(super) feedback: Option<String>,
     pub(super) pending_destructive_action: Option<WorkspaceAction>,
+    /// Why the last action on one row did not happen, shown on that row.
+    pub(super) row_problem: Option<(HistoryRow, String)>,
+    /// Whether the cancelled recordings are listed under their summary.
+    pub(super) cancelled_expanded: bool,
+    /// The saved recording being transcribed for this window, by job id.
+    pub(super) transcribing: Option<String>,
     pub(super) expanded_transcripts: HashSet<i64>,
     pub(super) copied_transcript: Option<i64>,
     pub(super) fix_word: Option<FixWordForm>,
@@ -41,8 +50,10 @@ pub(super) struct HistoryPageModel {
 
 /// Renders recovery and transcript history as one dense, flat document.
 /// Scrolling belongs to the shell's route-content container; this page never
-/// introduces a competing scroll region. Action feedback sits at the top, next
-/// to Recovery, rather than below a long transcript list.
+/// introduces a competing scroll region. A row says on itself what its
+/// buttons did or could not do, so clicking one never moves it. Feedback
+/// about no single row sits at the top, rather than below a long transcript
+/// list.
 pub(super) fn surface(
     model: HistoryPageModel,
     theme: ThemeTokens,
@@ -53,13 +64,28 @@ pub(super) fn surface(
         search_input,
         feedback,
         pending_destructive_action,
+        row_problem,
+        cancelled_expanded,
+        transcribing,
         expanded_transcripts,
         copied_transcript,
         fix_word,
         added_to_words,
     } = model;
+    let problem_for = |row: HistoryRow| {
+        row_problem
+            .as_ref()
+            .filter(|(subject, _)| *subject == row)
+            .map(|(_, problem)| problem.clone())
+    };
+    let recording_state = |id: &str| RecordingRowState {
+        transcribing: transcribing.as_deref() == Some(id),
+        problem: problem_for(HistoryRow::Recording(id.to_owned())),
+    };
     let has_recoveries = history.recovery.has_items();
     let recovery_detail = history.recovery.detail.clone();
+    let cancelled_summary = history.cancelled_summary();
+    let cancelled_items = history.cancelled;
     let recovery_items = history.recovery.items;
     let transcripts = history.transcripts;
     let has_more = history.has_more;
@@ -100,25 +126,41 @@ pub(super) fn surface(
                     .w_full()
                     .min_w_0()
                     .gap_0()
-                    .child(
-                        section_header(
-                            "history-recovery-section",
-                            "Recovery",
-                            recovery_detail,
-                            theme.danger,
-                            theme,
-                        )
-                        .child(
-                            gpui::div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(gpui_color(theme.text_muted))
-                                .child("Audio stays available until resolved"),
-                        ),
-                    )
+                    .child(section_header(
+                        "history-recovery-section",
+                        "Recovery",
+                        recovery_detail,
+                        theme.danger,
+                        theme,
+                    ))
                     .children(recovery_items.into_iter().map(|item| {
-                        recovery_row(item, pending_destructive_action.as_ref(), theme, cx)
+                        let state = recording_state(&item.id);
+                        recovery_row(item, state, pending_destructive_action.as_ref(), theme, cx)
                     })),
+            )
+        })
+        .when_some(cancelled_summary, |page, summary| {
+            let rows = cancelled_items
+                .into_iter()
+                .filter(|_| cancelled_expanded)
+                .map(|item| {
+                    let state = recording_state(&item.id);
+                    cancelled_row(item, state, theme, cx)
+                })
+                .collect::<Vec<_>>();
+            page.child(
+                v_flex()
+                    .debug_selector(|| "history-cancelled-section".to_owned())
+                    .w_full()
+                    .min_w_0()
+                    .gap_0()
+                    .child(cancelled_summary_line(
+                        summary,
+                        cancelled_expanded,
+                        theme,
+                        cx,
+                    ))
+                    .children(rows),
             )
         })
         .child(
@@ -154,6 +196,7 @@ pub(super) fn surface(
                 .children(transcripts.into_iter().map(|transcript| {
                     let id = transcript.id;
                     let state = TranscriptRowState {
+                        problem: problem_for(HistoryRow::Transcript(id)),
                         expanded: expanded_transcripts.contains(&id),
                         copied: copied_transcript == Some(id),
                         added_to_words: added_to_words == Some(id),
@@ -228,30 +271,76 @@ fn section_header(
         )
 }
 
+/// What a saved recording's row shows besides the recording itself.
+struct RecordingRowState {
+    /// Its transcription is running for this window.
+    transcribing: bool,
+    /// Why the last click on one of its buttons did nothing.
+    problem: Option<String>,
+}
+
+/// A saved recording's retry button. While its transcription runs, it reads
+/// "Transcribing…" and takes no clicks.
+fn retry_button(
+    item: &RecoveryItemViewModel,
+    transcribing: bool,
+    cx: &mut Context<SettingsShell>,
+) -> Button {
+    let action = WorkspaceAction::RetryRecovery {
+        id: item.id.clone(),
+        stage: item.stage,
+    };
+    let selector = action.selector();
+    action_button(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .small()
+        .label(if transcribing {
+            "Transcribing…"
+        } else {
+            item.primary_action_label()
+        })
+        .disabled(transcribing)
+        .on_click(cx.listener(move |shell, _, _, cx| {
+            shell.emit_workspace_action(action.clone(), cx);
+            cx.notify();
+        }))
+}
+
+/// One failed dictation: why it failed, then the text it got as far as or,
+/// without any, what to do about it. A problem with one of its buttons
+/// takes that second line.
 fn recovery_row(
     item: RecoveryItemViewModel,
+    state: RecordingRowState,
     pending_destructive_action: Option<&WorkspaceAction>,
     theme: ThemeTokens,
     cx: &mut Context<SettingsShell>,
 ) -> gpui::Div {
     let row_selector = format!("history-recovery-item-{}", item.id);
-    let retry_action = WorkspaceAction::RetryRecovery {
-        id: item.id.clone(),
-        stage: item.stage,
-    };
-    let retry_selector = retry_action.selector();
-    let delete_action = WorkspaceAction::DeleteRecovery {
-        id: item.id.clone(),
-    };
-    let action_label = item.primary_action_label();
+    let retry = retry_button(&item, state.transcribing, cx);
+    let delete = row_delete_button(
+        WorkspaceAction::DeleteRecovery {
+            id: item.id.clone(),
+        },
+        pending_destructive_action,
+        cx,
+    )
+    .disabled(state.transcribing);
     let mut metadata = format!("{} · {}", item.captured_at, item.duration);
     if let Some(expires) = &item.expires {
         metadata.push_str(" · ");
         metadata.push_str(expires);
     }
     let metadata_selector = format!("history-recovery-metadata-{}", item.id);
-    let error_selector = format!("history-recovery-error-{}", item.id);
-    let preview_selector = format!("history-recovery-preview-{}", item.id);
+    let detail = state
+        .problem
+        .map(|problem| ("problem", problem, theme.danger))
+        .or(item
+            .transcript_preview
+            .map(|preview| ("preview", preview, theme.text)))
+        .or(item
+            .advice
+            .map(|advice| ("advice", advice, theme.text_muted)));
 
     h_flex()
         .debug_selector(move || row_selector)
@@ -277,7 +366,7 @@ fn recovery_row(
                                 .flex_none()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(item.stage.label()),
+                                .child(item.reason),
                         )
                         .child(
                             single_line_clip(metadata_selector, metadata)
@@ -285,51 +374,121 @@ fn recovery_row(
                                 .text_color(gpui_color(theme.text_muted)),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .gap_2()
-                        .child(
-                            single_line_clip(error_selector, item.error)
-                                .flex_auto()
-                                .text_xs()
-                                .text_color(gpui_color(theme.danger)),
-                        )
-                        .when_some(item.transcript_preview, |line, preview| {
-                            line.child(
-                                single_line_clip(preview_selector, preview)
-                                    .flex_auto()
-                                    .text_xs()
-                                    .text_color(gpui_color(theme.text_muted)),
-                            )
-                        }),
-                ),
+                .when_some(detail, |lines, (kind, detail, color)| {
+                    lines.child(
+                        single_line_clip(format!("history-recovery-{kind}-{}", item.id), detail)
+                            .text_xs()
+                            .text_color(gpui_color(color)),
+                    )
+                }),
+        )
+        .child(h_flex().flex_none().gap_1().child(retry).child(delete))
+}
+
+/// The cancelled recordings in one quiet line. They are not failures, so
+/// they stay folded until "Show" lists them below it.
+fn cancelled_summary_line(
+    summary: String,
+    expanded: bool,
+    theme: ThemeTokens,
+    cx: &mut Context<SettingsShell>,
+) -> gpui::Div {
+    h_flex()
+        .w_full()
+        .h(px(CANCELLED_SUMMARY_HEIGHT))
+        .min_w_0()
+        .justify_between()
+        // The hairline is always laid out, so the line's content does not
+        // move by half a pixel when its rows appear.
+        .border_b_1()
+        .border_color(if expanded {
+            gpui_color(theme.border)
+        } else {
+            gpui::transparent_black()
+        })
+        .px_1()
+        .gap_4()
+        .child(
+            single_line_clip("history-cancelled-summary", summary)
+                .text_xs()
+                .text_color(gpui_color(theme.text_muted)),
         )
         .child(
-            h_flex()
+            action_button("history-cancelled-toggle")
+                .debug_selector(|| "history-cancelled-toggle".to_owned())
                 .flex_none()
-                .gap_1()
+                .ghost()
+                .small()
+                .label(if expanded { "Hide" } else { "Show" })
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.toggle_cancelled_recordings(cx);
+                })),
+        )
+}
+
+/// One recording discarded with Esc. Deleting it takes one click: it was
+/// thrown away once already, and expires within a day.
+fn cancelled_row(
+    item: RecoveryItemViewModel,
+    state: RecordingRowState,
+    theme: ThemeTokens,
+    cx: &mut Context<SettingsShell>,
+) -> gpui::Div {
+    let id = item.id.clone();
+    let row_selector = format!("history-cancelled-item-{id}");
+    let retry = retry_button(&item, state.transcribing, cx);
+    let delete_action = WorkspaceAction::DeleteRecovery { id: id.clone() };
+    let delete_selector = delete_action.selector();
+
+    h_flex()
+        .debug_selector(move || row_selector)
+        .w_full()
+        .h(px(CANCELLED_ROW_HEIGHT))
+        .min_w_0()
+        .justify_between()
+        .border_b_1()
+        .border_color(gpui_color(theme.border))
+        .px_1()
+        .gap_4()
+        .child(
+            h_flex()
+                .min_w_0()
+                .flex_auto()
+                .gap_2()
                 .child(
-                    action_button(SharedString::from(retry_selector.clone()))
-                        .debug_selector(move || retry_selector)
-                        .small()
-                        .label(action_label)
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.emit_workspace_action(retry_action.clone(), cx);
-                            cx.notify();
-                        })),
+                    gpui::div()
+                        .flex_none()
+                        .text_sm()
+                        .child(format!("{} · {}", item.captured_at, item.duration)),
                 )
-                .child(delete_button(
-                    delete_action,
-                    "Delete",
-                    pending_destructive_action,
-                    cx,
-                )),
+                .when_some(state.problem, |line, problem| {
+                    line.child(
+                        single_line_clip(format!("history-cancelled-problem-{id}"), problem)
+                            .text_xs()
+                            .text_color(gpui_color(theme.danger)),
+                    )
+                }),
+        )
+        .child(
+            h_flex().flex_none().gap_1().child(retry).child(
+                action_button(SharedString::from(delete_selector.clone()))
+                    .debug_selector(move || delete_selector)
+                    .small()
+                    .w(px(ROW_DELETE_WIDTH))
+                    .label("Delete")
+                    .disabled(state.transcribing)
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        shell.emit_workspace_action(delete_action.clone(), cx);
+                        cx.notify();
+                    })),
+            ),
         )
 }
 
 /// What a transcript row shows besides the transcript itself.
 struct TranscriptRowState {
+    /// Why the last click on one of its buttons did nothing.
+    problem: Option<String>,
     expanded: bool,
     copied: bool,
     added_to_words: bool,
@@ -347,6 +506,7 @@ fn transcript_row(
     cx: &mut Context<SettingsShell>,
 ) -> gpui::Div {
     let TranscriptRowState {
+        problem,
         expanded,
         copied,
         added_to_words,
@@ -361,6 +521,15 @@ fn transcript_row(
         transcript.created_at, transcript.word_count, transcript.duration
     );
     let metadata_selector = format!("history-transcript-metadata-{id}");
+    // A problem takes the metadata line, so the row keeps its height.
+    let second_line = match problem {
+        Some(problem) => single_line_clip(format!("history-transcript-problem-{id}"), problem)
+            .text_color(gpui_color(theme.danger)),
+        None => {
+            single_line_clip(metadata_selector, metadata).text_color(gpui_color(theme.text_muted))
+        }
+    }
+    .text_xs();
     let text = if expanded {
         gpui::div()
             .debug_selector(move || format!("history-transcript-text-{id}"))
@@ -404,11 +573,7 @@ fn transcript_row(
                             cx.listener(move |shell, _, _, cx| shell.toggle_transcript(id, cx)),
                         )
                         .child(text)
-                        .child(
-                            single_line_clip(metadata_selector, metadata)
-                                .text_xs()
-                                .text_color(gpui_color(theme.text_muted)),
-                        ),
+                        .child(second_line),
                 )
                 .child(
                     h_flex()
@@ -418,9 +583,8 @@ fn transcript_row(
                             actions.child(fix_word_button(id, added_to_words, cx))
                         })
                         .child(copy_button(id, copied, cx))
-                        .child(delete_button(
+                        .child(row_delete_button(
                             WorkspaceAction::DeleteTranscript { id },
-                            "Delete",
                             pending_destructive_action,
                             cx,
                         )),

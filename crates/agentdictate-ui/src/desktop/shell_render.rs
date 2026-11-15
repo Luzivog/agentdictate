@@ -58,6 +58,9 @@ impl RoutePageModel {
                 search_input: shell.routes.history_search_input.clone(),
                 feedback: shell.routes.entry(Route::History).feedback.clone(),
                 pending_destructive_action: shell.routes.pending_destructive_action.clone(),
+                row_problem: shell.routes.history_row_problem.clone(),
+                cancelled_expanded: shell.routes.cancelled_expanded,
+                transcribing: shell.transcribing_recording().map(str::to_owned),
                 expanded_transcripts: shell.routes.expanded_transcripts.clone(),
                 copied_transcript: shell.copied_transcript(),
                 fix_word: shell

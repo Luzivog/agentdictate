@@ -1,8 +1,8 @@
 //! Workspace view-model contracts.
 
 use agentdictate_core::{
-    HistoryPageSnapshot, HistorySnapshot, JobId, JobStage, RecoverySnapshot, UsageDaySnapshot,
-    UsageSnapshot, UsageTotalsSnapshot, WorkspaceSnapshot,
+    FailureKind, HistoryPageSnapshot, HistorySnapshot, JobId, JobStage, RecoverySnapshot,
+    UsageDaySnapshot, UsageSnapshot, UsageTotalsSnapshot, WorkspaceSnapshot,
 };
 use agentdictate_ui::{
     HistoryViewModel, RecoveryItemViewModel, RecoveryStage, TranscriptViewModel, UsageDayViewModel,
@@ -89,23 +89,47 @@ fn recovery_items_offer_the_retry_their_state_needs_and_say_when_they_expire() {
         item(JobStage::Cancelled, "", TimeDelta::days(1)),
         item(JobStage::Failed, "Stored words.", TimeDelta::days(7)),
         item(JobStage::Failed, "", TimeDelta::days(7)),
+        RecoverySnapshot {
+            failure: Some(FailureKind::Offline),
+            error_message: Some("error sending request".to_owned()),
+            ..item(JobStage::Failed, "", TimeDelta::days(7))
+        },
     ];
 
     let history =
         HistoryViewModel::from_snapshots(&recoveries, &HistoryPageSnapshot::default(), &now());
 
-    let [cancelled, paste, transcribe] = &history.recovery.items[..] else {
-        panic!("every Recovery item is listed");
+    // A cancelled recording is not a failure: it is listed apart from
+    // Recovery and left out of its count.
+    let [cancelled] = &history.cancelled[..] else {
+        panic!("the cancelled recording is listed on its own");
     };
     assert_eq!(cancelled.stage, RecoveryStage::Cancelled);
-    assert_eq!(cancelled.stage.label(), "Cancelled — transcribe anyway?");
     assert_eq!(cancelled.primary_action_label(), "Transcribe");
-    assert_eq!(cancelled.expires.as_deref(), Some("Expires in 24 hours"));
     assert_eq!(cancelled.captured_at, "Today 09:55");
+    assert_eq!(
+        history.cancelled_summary().as_deref(),
+        Some("1 cancelled recording · kept for a day")
+    );
+    assert_eq!(history.recovery.item_count, 3);
+    assert_eq!(history.recovery.detail, "3 recordings need your attention");
+
+    let [paste, transcribe, offline] = &history.recovery.items[..] else {
+        panic!("every failed dictation is listed");
+    };
     assert_eq!(paste.stage, RecoveryStage::Delivery);
+    assert_eq!(paste.reason, "Ready to paste");
     assert_eq!(paste.transcript_preview.as_deref(), Some("Stored words."));
     assert_eq!(transcribe.stage, RecoveryStage::Transcription);
+    assert_eq!(transcribe.reason, "Needs transcription");
+    assert_eq!(transcribe.advice, None);
     assert_eq!(transcribe.expires.as_deref(), Some("Expires in 7 days"));
+    // A typed failure is worded; its raw error stays in the log.
+    assert_eq!(offline.reason, "Couldn't reach OpenAI");
+    assert_eq!(
+        offline.advice.as_deref(),
+        Some("Check your internet connection, then transcribe it again.")
+    );
 }
 
 #[test]

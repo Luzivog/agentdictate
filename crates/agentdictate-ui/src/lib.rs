@@ -29,7 +29,7 @@ pub use desktop::{
     SettingsWindow, WindowSinks, run_recording_overlay, run_settings_window,
 };
 pub use failure::{
-    FailureWording, NoticeWording, failure_wording, notice_wording, recovery_reason,
+    FailureWording, NoticeWording, RecoveryReason, failure_wording, notice_wording, recovery_reason,
 };
 pub use history::{
     HistoryViewModel, RecoveryItemViewModel, RecoveryStage, RecoveryViewModel, TranscriptViewModel,
@@ -51,7 +51,9 @@ pub use view_model::{HomeStatus, NavigationItemViewModel, ReadinessFix, ShellVie
 #[cfg(feature = "desktop")]
 pub use window_frame::AgentDictateWindowFrame;
 pub use words::{WordRowViewModel, WordsEdit, WordsError, word_rows};
-pub use workspace::{UiActionError, WorkspaceAction, WorkspaceActionSink, WorkspaceViewModel};
+pub use workspace::{
+    HistoryRow, UiActionError, WorkspaceAction, WorkspaceActionSink, WorkspaceViewModel,
+};
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

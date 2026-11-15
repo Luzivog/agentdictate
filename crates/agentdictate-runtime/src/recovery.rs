@@ -4,9 +4,10 @@ use crate::retention::recovery_lifetime;
 use crate::{DeliveryStatus, Runtime, RuntimeError};
 
 impl Runtime {
-    /// The dictations the user can retry or delete in Recovery, newest
-    /// first, each with when it expires. Jobs still recording or processing
-    /// are not listed.
+    /// The saved recordings the user can retry or delete in History, newest
+    /// first, each with when it expires: failed dictations, which Recovery
+    /// lists, and recordings cancelled with Esc, which it lists apart. Jobs
+    /// still recording or processing are not listed.
     pub fn recoveries(&self) -> Result<Vec<RecoverySnapshot>, RuntimeError> {
         Ok(self
             .recoverable_jobs()?

@@ -663,7 +663,7 @@ fn escape_after_a_long_recording_keeps_it_in_recovery_and_transcribing_it_copies
     assert_eq!(cancelled.stage, JobStage::Cancelled);
     assert!(started.audio_path.is_file());
     assert_eq!(daemon.phase(), WorkflowPhase::Ready);
-    assert_eq!(daemon.snapshot().recoverable_count, 1);
+    assert_eq!(daemon.snapshot().recoverable_count, 0);
     let recovery = recoveries(&paths).remove(0);
     assert_eq!(recovery.job_id, started.id);
     assert_eq!(recovery.stage, JobStage::Cancelled);

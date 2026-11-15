@@ -69,7 +69,8 @@ review checked where the lanes met, and its findings were fixed before release.
 - Settings apply as they change. Six everyday controls are shown; the rest are under Advanced.
 - The shortcut is captured by physical key, so it works on any keyboard layout.
 - A second window launch raises the existing window.
-- An Esc-cancelled recording longer than 5 s stays in Recovery for 24 hours.
+- An Esc-cancelled recording longer than 5 s is kept for 24 hours, listed in History apart from
+  Recovery.
 
 **Data and privacy**
 - The schema is versioned with numbered migrations. Sessions and History are merged into one

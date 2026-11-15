@@ -64,8 +64,9 @@ lag behind this repository. See [packages](docs/INSTALL.md#packages).
    press it again. Keep that field focused until the text appears.
 
 Press <kbd>Esc</kbd> while recording to throw the recording away. If you recorded
-for more than 5 seconds, it waits in **History**, under **Recovery**, for a day in
-case you change your mind. You can close the window; dictation keeps working. To stop AgentDictate, choose **Quit AgentDictate**
+for more than 5 seconds, it waits in **History** for a day in case you change your
+mind: **Show** on the cancelled recordings line lists them, and **Transcribe** copies
+the text. You can close the window; dictation keeps working. To stop AgentDictate, choose **Quit AgentDictate**
 in the tray menu.
 
 ## Everyday use
@@ -107,7 +108,8 @@ in the tray menu.
   database kept while AgentDictate updates its format is deleted too.
 - A failed dictation waits in **Recovery**, with its text and audio, for 7 days, then
   both are deleted, unless **Keep audio recordings** keeps the audio. A recording you
-  cancelled with <kbd>Esc</kbd> after more than 5 seconds waits there for a day.
+  cancelled with <kbd>Esc</kbd> after more than 5 seconds waits in **History** for a
+  day.
 - Usage numbers, such as minutes and estimated cost, stay after **Keep transcripts**
   removes the text.
 - Logs can contain transcript text.

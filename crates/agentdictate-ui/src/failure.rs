@@ -97,20 +97,36 @@ pub const fn notice_wording(notice: DictationNotice) -> NoticeWording {
     }
 }
 
+/// Why a Recovery item is there: a headline, and what to do about it when
+/// the failure is typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryReason {
+    pub headline: String,
+    pub advice: Option<&'static str>,
+}
+
 /// The reason a Recovery item shows: its failure's wording, or for an item
 /// without one (a note, or an item from before failures were typed) its
-/// stored message.
+/// stored message. `None` when it has neither.
 #[must_use]
-pub fn recovery_reason(failure: Option<FailureKind>, stored_message: Option<&str>) -> String {
+pub fn recovery_reason(
+    failure: Option<FailureKind>,
+    stored_message: Option<&str>,
+) -> Option<RecoveryReason> {
     match failure {
         Some(kind) => {
             let wording = failure_wording(kind);
-            format!("{} · {}", wording.headline, wording.advice)
+            Some(RecoveryReason {
+                headline: wording.headline.to_owned(),
+                advice: Some(wording.advice),
+            })
         }
         None => stored_message
             .filter(|message| !message.trim().is_empty())
-            .unwrap_or("Recording saved safely")
-            .to_owned(),
+            .map(|message| RecoveryReason {
+                headline: message.to_owned(),
+                advice: None,
+            }),
     }
 }
 
@@ -122,13 +138,17 @@ mod tests {
     fn a_typed_failure_is_worded_instead_of_its_raw_error_and_a_note_shows_as_stored() {
         let raw = "Could not reach OpenAI: error sending request for url (https://api.openai.com/v1/audio/transcriptions)";
 
-        let reason = recovery_reason(Some(FailureKind::Offline), Some(raw));
+        let reason = recovery_reason(Some(FailureKind::Offline), Some(raw)).unwrap();
 
-        assert!(reason.starts_with("Couldn't reach OpenAI · "), "{reason}");
-        assert!(!reason.contains("error sending request"), "{reason}");
+        assert_eq!(reason.headline, "Couldn't reach OpenAI");
+        assert!(reason.advice.is_some());
         assert_eq!(
             recovery_reason(None, Some("Cancelled before paste")),
-            "Cancelled before paste"
+            Some(RecoveryReason {
+                headline: "Cancelled before paste".to_owned(),
+                advice: None,
+            })
         );
+        assert_eq!(recovery_reason(None, Some(" ")), None);
     }
 }
