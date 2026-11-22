@@ -1475,6 +1475,41 @@ fn stalled_recorder_preserves_audio_for_recovery() {
     );
 }
 
+#[test]
+fn starting_a_recording_warms_the_transcription_connection() {
+    #[derive(Clone, Default)]
+    struct CountingTranscriber {
+        warmups: Arc<AtomicUsize>,
+    }
+
+    impl Transcriber for CountingTranscriber {
+        fn transcribe(
+            &mut self,
+            _job: &RecordingJob,
+            _encoding: Option<FinishingEncode>,
+        ) -> Result<Transcript, ExternalError> {
+            Ok(Transcript {
+                text: "warmed".into(),
+                model: "gpt-transcribe".into(),
+            })
+        }
+
+        fn prepare_connection(&self) {
+            self.warmups.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let directory = tempdir().unwrap();
+    let paths = app_paths(directory.path());
+    let transcriber = CountingTranscriber::default();
+    let warmups = Arc::clone(&transcriber.warmups);
+    let mut daemon = daemon_with(&paths, Settings::default(), transcriber);
+
+    let _job = daemon.start_recording().unwrap();
+
+    assert_eq!(warmups.load(Ordering::SeqCst), 1);
+}
+
 /// The recorder process of `job_id` exits by itself, as the owner reports it.
 fn exit_recorder<R, T, D>(daemon: &mut Daemon<R, T, D>, job_id: agentdictate_core::JobId)
 where

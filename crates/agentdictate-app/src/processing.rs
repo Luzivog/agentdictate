@@ -24,6 +24,11 @@ pub trait Transcriber: Clone + Send + 'static {
     /// Follows saved settings: the API key, and the options of jobs recorded
     /// before options were stored with them.
     fn update_settings(&mut self, _settings: &Settings) {}
+
+    /// Warms the transcription connection in the background while a recording
+    /// runs, so DNS, TCP, and TLS are ready before capture stops. Must never
+    /// block the caller.
+    fn prepare_connection(&self) {}
 }
 
 /// Everything one job's transcription needs, moved out from under the daemon

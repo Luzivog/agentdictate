@@ -315,6 +315,81 @@ fn an_api_key_check_asks_to_transcribe_nothing_and_reads_a_refusal() {
     assert_eq!(check.check("sk-te\nst"), ApiKeyCheck::Rejected);
 }
 
+#[test]
+fn prepare_connection_warms_a_pooled_socket_reused_by_transcription() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (warmed_sender, warmed_receiver) = mpsc::channel();
+    let server = thread::spawn(move || {
+        // Accept exactly one TCP connection and serve both the HEAD warmup and
+        // the subsequent POST transcription on that same keep-alive socket.
+        let (mut stream, _) = listener.accept().unwrap();
+        let head = read_http_request(&mut stream);
+        assert!(
+            head.starts_with("HEAD /v1/audio/transcriptions HTTP/1.1"),
+            "{head}"
+        );
+        write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 151\r\nConnection: keep-alive\r\n\r\n"
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        warmed_sender.send(()).unwrap();
+
+        let post = read_http_request(&mut stream);
+        let body = r#"{"text":"Warm connection text."}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nopenai-processing-ms: 42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        post
+    });
+    let directory = tempdir().unwrap();
+    let audio_path = directory.path().join("recording.wav");
+    std::fs::write(&audio_path, b"RIFFrecorded speech").unwrap();
+    let transport =
+        ReqwestOpenAiTransport::with_api_base("sk-test", format!("http://{address}/v1"));
+    let mut worker_clone = transport.clone();
+
+    transport.prepare_connection();
+    warmed_receiver
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("preconnect HEAD should arrive");
+    // Give reqwest a brief moment to return the idle keep-alive socket to the pool.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let text = worker_clone
+        .transcribe_audio(transcription_request(&audio_path))
+        .unwrap();
+
+    let post = server.join().unwrap();
+    assert_eq!(text, "Warm connection text.");
+    assert!(
+        post.starts_with("POST /v1/audio/transcriptions HTTP/1.1"),
+        "{post}"
+    );
+}
+
+#[test]
+fn prepare_connection_skips_probes_without_an_api_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let transport = ReqwestOpenAiTransport::with_api_base("", format!("http://{address}/v1"));
+
+    transport.prepare_connection();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    assert!(
+        listener.accept().is_err(),
+        "empty API key must not open outbound connections"
+    );
+}
+
 fn transcription_request(audio_path: &std::path::Path) -> TranscriptionRequest<'_> {
     TranscriptionRequest {
         keywords: &[],

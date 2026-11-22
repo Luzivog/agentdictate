@@ -163,7 +163,9 @@ checkpoint in the `dictation_jobs` table before the next step starts.
    thread, and launches the overlay helper. Once audio flows, the recorder owner
    thread starts one `ffmpeg` that encodes the growing WAV to WebM/Opus (32 kbps,
    speech mode) while you speak; every 50 ms, a feeder thread hands it what
-   `pw-record` appended.
+   `pw-record` appended. When an API key is configured, starting a recording also
+   warms the OpenAI HTTP/2 connection in the background (with stale-while-revalidate
+   DNS caching) so DNS and TLS finish while you speak instead of after you stop.
 2. **Stop.** A second press, a hold release, the tray, or `agentdictate stop`
    ends the overlay's recording look at once, but capture goes on for 300 ms
    (`STOP_TAIL`), so a word still sounding at the press is not clipped. Then the
@@ -187,7 +189,8 @@ checkpoint in the `dictation_jobs` table before the next step starts.
    now, as it does for every Recovery retry; without ffmpeg, the WAV itself is
    uploaded. The app posts the audio to `/v1/audio/transcriptions` with the model,
    `languages[]`, `keywords[]` (the vocabulary spellings with a letter or digit),
-   and `prompt` (the context). A request that fails before it reaches OpenAI is sent once more, and an
+   and `prompt` (the context). A request that fails before it reaches OpenAI invalidates
+   the cached DNS entry, replaces the shared connection pool, and is sent once more, and an
    HTTP 400 saying OpenAI cannot decode the WebM resends the WAV once. Nothing else is retried, not even a
    request that got no answer within the 180 s limit.
 4. **Empty results.** An empty result from a near-silent WAV ends with the "Didn't

@@ -1,5 +1,15 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
+use std::future::Future;
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{
+    Arc, Mutex, PoisonError, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use agentdictate_core::{ApiKeyCheck, DictationOptions, FailureKind, Settings};
@@ -11,9 +21,31 @@ use agentdictate_runtime::{ExternalError, RecordingJob, Transcript};
 use crate::Transcriber;
 use crate::opus_encoder::{FinishingEncode, encode_file};
 use reqwest::StatusCode;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::Value;
 
 const OPENAI_API_BASE: &str = "https://api.openai.com/v1";
+
+/// How long resolved addresses are served directly before a background refresh
+/// runs on the next lookup.
+const DNS_FRESH_TTL: Duration = Duration::from_secs(60);
+/// How long stale addresses may still be served immediately while a background
+/// lookup refreshes them. A connection failure invalidates the cache at once.
+const DNS_STALE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Keep idle pooled connections past typical gaps between dictations.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// OS-level TCP keepalive probes keep NAT mappings alive and detect silently
+/// dropped sockets before a dictation stops.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(20);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const TCP_KEEPALIVE_RETRIES: u32 = 3;
+/// Fail writes on a silently broken TCP connection promptly so the immediate
+/// retry runs instead of stalling.
+const TCP_USER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounds background connection warming started when a recording begins.
+const PRECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Skip redundant preconnect probes right after a recent request or warmup.
+const WARM_FRESH_INTERVAL: Duration = Duration::from_secs(25);
 
 /// Container of the audio sent to the transcription endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,11 +264,209 @@ fn transcription_form(
     Ok(form)
 }
 
+type LookupFn = Arc<dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+/// In-memory stale-while-revalidate DNS cache for the OpenAI HTTP client.
+///
+/// Short DNS TTLs combined with lossy upstream resolvers can trigger a 5 s
+/// OS resend timeout right when a dictation stops. Serving recently resolved
+/// addresses immediately while refreshing them asynchronously keeps DNS off
+/// the stop-to-paste path; any connection failure invalidates the cache so IP
+/// rotations or network changes self-heal on retry.
+struct CachedDnsResolver {
+    lookup: LookupFn,
+    fresh_ttl: Duration,
+    stale_ttl: Duration,
+    entries: Arc<Mutex<HashMap<String, DnsEntry>>>,
+}
+
+#[derive(Default)]
+struct DnsEntry {
+    cached: Option<(Vec<SocketAddr>, Instant)>,
+    in_flight: Option<Arc<InFlightLookup>>,
+}
+
+struct InFlightLookup {
+    state: Mutex<InFlightState>,
+}
+
+enum InFlightState {
+    Pending(Vec<Waker>),
+    Ready(Result<Vec<SocketAddr>, String>),
+}
+
+impl InFlightLookup {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(InFlightState::Pending(Vec::new())),
+        })
+    }
+
+    fn complete(&self, result: Result<Vec<SocketAddr>, String>) {
+        let wakers = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match std::mem::replace(&mut *state, InFlightState::Ready(result)) {
+                InFlightState::Pending(wakers) => wakers,
+                InFlightState::Ready(_) => Vec::new(),
+            }
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+}
+
+struct InFlightFuture {
+    in_flight: Arc<InFlightLookup>,
+}
+
+impl Future for InFlightFuture {
+    type Output = Result<Addrs, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self
+            .in_flight
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match &mut *state {
+            InFlightState::Pending(wakers) => {
+                if !wakers.iter().any(|waker| waker.will_wake(context.waker())) {
+                    wakers.push(context.waker().clone());
+                }
+                Poll::Pending
+            }
+            InFlightState::Ready(Ok(addrs)) => {
+                let addrs: Addrs = Box::new(addrs.clone().into_iter());
+                Poll::Ready(Ok(addrs))
+            }
+            InFlightState::Ready(Err(message)) => {
+                Poll::Ready(Err(Box::new(io::Error::other(message.clone()))))
+            }
+        }
+    }
+}
+
+impl CachedDnsResolver {
+    fn system() -> Self {
+        Self::new(
+            DNS_FRESH_TTL,
+            DNS_STALE_TTL,
+            Arc::new(|host| {
+                (host, 0)
+                    .to_socket_addrs()
+                    .map(|addrs| addrs.collect::<Vec<_>>())
+            }),
+        )
+    }
+
+    fn new(fresh_ttl: Duration, stale_ttl: Duration, lookup: LookupFn) -> Self {
+        Self {
+            lookup,
+            fresh_ttl,
+            stale_ttl,
+            entries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn invalidate_all(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn resolve_host(&self, host: String) -> Resolving {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = entries.entry(host.clone()).or_default();
+        if let Some((addrs, resolved_at)) = &entry.cached {
+            let age = now.saturating_duration_since(*resolved_at);
+            if age < self.fresh_ttl {
+                let cached: Addrs = Box::new(addrs.clone().into_iter());
+                return Box::pin(std::future::ready(Ok(cached)));
+            }
+            if age < self.stale_ttl {
+                if entry.in_flight.is_none() {
+                    let in_flight = self.spawn_lookup(host);
+                    entry.in_flight = Some(in_flight);
+                }
+                let cached: Addrs = Box::new(addrs.clone().into_iter());
+                return Box::pin(std::future::ready(Ok(cached)));
+            }
+        }
+        let in_flight = if let Some(existing) = &entry.in_flight {
+            Arc::clone(existing)
+        } else {
+            let created = self.spawn_lookup(host);
+            entry.in_flight = Some(Arc::clone(&created));
+            created
+        };
+        Box::pin(InFlightFuture { in_flight })
+    }
+
+    fn spawn_lookup(&self, host: String) -> Arc<InFlightLookup> {
+        let in_flight = InFlightLookup::new();
+        let lookup = Arc::clone(&self.lookup);
+        let entries = Arc::clone(&self.entries);
+        let worker_flight = Arc::clone(&in_flight);
+        let spawned = std::thread::Builder::new()
+            .name("agentdictate-dns".into())
+            .spawn(move || {
+                let result = (lookup)(&host)
+                    .and_then(|addrs| {
+                        if addrs.is_empty() {
+                            Err(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("no addresses resolved for {host}"),
+                            ))
+                        } else {
+                            Ok(addrs)
+                        }
+                    })
+                    .map_err(|error| error.to_string());
+                {
+                    let mut map = entries.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = map.get_mut(&host)
+                        && entry
+                            .in_flight
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &worker_flight))
+                    {
+                        entry.in_flight = None;
+                        if let Ok(addrs) = &result {
+                            entry.cached = Some((addrs.clone(), Instant::now()));
+                        }
+                    }
+                }
+                worker_flight.complete(result);
+            });
+        if let Err(error) = spawned {
+            in_flight.complete(Err(format!("could not start DNS lookup thread: {error}")));
+        }
+        in_flight
+    }
+}
+
+impl Resolve for CachedDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        self.resolve_host(name.as_str().to_owned())
+    }
+}
+
 /// The shared HTTP client configuration for OpenAI requests.
-fn http_client() -> reqwest::blocking::Client {
+fn http_client(dns: Arc<CachedDnsResolver>) -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
+        .dns_resolver(dns)
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(180))
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .tcp_keepalive(TCP_KEEPALIVE)
+        .tcp_keepalive_interval(TCP_KEEPALIVE_INTERVAL)
+        .tcp_keepalive_retries(TCP_KEEPALIVE_RETRIES)
+        .tcp_user_timeout(TCP_USER_TIMEOUT)
+        .tcp_nodelay(true)
+        .http2_adaptive_window(true)
         .build()
         .expect("the rustls HTTP client must be constructible")
 }
@@ -267,6 +497,10 @@ pub struct TranscriptionRequest<'a> {
 /// The speech-to-text service boundary; tests substitute a fake.
 pub trait SpeechTransport: Clone + Send + 'static {
     fn set_api_key(&mut self, _api_key: &str) {}
+
+    /// Warms DNS and the TLS/HTTP connection in the background while a
+    /// recording is active. Must never block.
+    fn prepare_connection(&self) {}
 
     fn transcribe_audio(
         &mut self,
@@ -343,12 +577,84 @@ impl<S: SpeechTransport> Transcriber for TranscriptionPipeline<S> {
         self.speech.set_api_key(&settings.openai_api_key);
         self.settings = settings.clone();
     }
+
+    fn prepare_connection(&self) {
+        self.speech.prepare_connection();
+    }
 }
 
-/// OpenAI's HTTP transcription endpoint. Clones share one connection pool.
+struct SharedTransport {
+    dns: Arc<CachedDnsResolver>,
+    client: RwLock<reqwest::blocking::Client>,
+    last_activity: Mutex<Option<Instant>>,
+    warming: AtomicBool,
+}
+
+impl SharedTransport {
+    fn new() -> Self {
+        let dns = Arc::new(CachedDnsResolver::system());
+        let client = http_client(Arc::clone(&dns));
+        Self {
+            dns,
+            client: RwLock::new(client),
+            last_activity: Mutex::new(None),
+            warming: AtomicBool::new(false),
+        }
+    }
+
+    fn client(&self) -> reqwest::blocking::Client {
+        self.client
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Invalidates cached DNS entries and replaces the shared HTTP connection
+    /// pool so every clone picks up the fresh client on retry and later jobs.
+    fn reset_client(&self) {
+        self.dns.invalidate_all();
+        let fresh = http_client(Arc::clone(&self.dns));
+        *self.client.write().unwrap_or_else(PoisonError::into_inner) = fresh;
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn note_activity(&self) {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    fn recently_active(&self, within: Duration) -> bool {
+        self.last_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|at| at.elapsed() < within)
+    }
+}
+
+struct ClearWarming<'a>(&'a AtomicBool);
+
+impl Drop for ClearWarming<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct TranscriptionResponse {
+    status: StatusCode,
+    body: String,
+    openai_processing_ms: Option<u64>,
+}
+
+/// OpenAI's HTTP transcription endpoint. Clones share one connection pool and
+/// DNS cache.
 #[derive(Clone)]
 pub struct ReqwestOpenAiTransport {
-    client: reqwest::blocking::Client,
+    shared: Arc<SharedTransport>,
     api_key: String,
     api_base: String,
     ffmpeg: PlatformExecutable,
@@ -365,7 +671,7 @@ impl ReqwestOpenAiTransport {
     #[must_use]
     pub fn with_api_base(api_key: impl Into<String>, api_base: impl Into<String>) -> Self {
         Self {
-            client: http_client(),
+            shared: Arc::new(SharedTransport::new()),
             api_key: api_key.into().trim().to_owned(),
             api_base: api_base.into().trim_end_matches('/').to_owned(),
             ffmpeg: PlatformExecutable::discover(PlatformTool::Ffmpeg),
@@ -390,16 +696,17 @@ impl ReqwestOpenAiTransport {
         Ok(format!("Bearer {}", self.api_key))
     }
 
-    /// Posts one transcription form and returns OpenAI's status and body.
-    /// A failure before any status arrives (connecting, sending the request,
-    /// or streaming its body) is retried once, immediately, on a fresh
+    /// Posts one transcription form and returns OpenAI's status, body, and
+    /// server processing time header. A failure before any status arrives
+    /// (connecting, sending the request, or streaming its body) invalidates
+    /// cached DNS entries and retries once, immediately, on a fresh shared
     /// connection pool; the classic cause is a pooled keep-alive connection
     /// that the network silently dropped. Nothing is retried once a status
     /// arrives, so an HTTP error is never repeated here.
     fn send_transcription(
         &mut self,
         form: impl Fn() -> Result<reqwest::blocking::multipart::Form, ExternalError>,
-    ) -> Result<(StatusCode, String), ExternalError> {
+    ) -> Result<TranscriptionResponse, ExternalError> {
         let url = format!("{}/audio/transcriptions", self.api_base);
         let authorization = self.authorization()?;
         let send = |client: &reqwest::blocking::Client, form| {
@@ -409,12 +716,14 @@ impl ReqwestOpenAiTransport {
                 .multipart(form)
                 .send()
         };
-        let response = match send(&self.client, form()?) {
+        let client = self.shared.client();
+        let response = match send(&client, form()?) {
             Ok(response) => response,
             Err(error) if failed_before_status(&error) => {
                 tracing::warn!(%error, "transcription request retried");
-                self.client = http_client();
-                send(&self.client, form()?).map_err(|error| {
+                self.shared.reset_client();
+                let fresh = self.shared.client();
+                send(&fresh, form()?).map_err(|error| {
                     ExternalError::of_kind(
                         FailureKind::Offline,
                         format!("Could not reach OpenAI: {error}"),
@@ -428,14 +737,24 @@ impl ReqwestOpenAiTransport {
                 ));
             }
         };
+        self.shared.note_activity();
         let status = response.status();
+        let openai_processing_ms = response
+            .headers()
+            .get("openai-processing-ms")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
         let body = response.text().map_err(|error| {
             ExternalError::of_kind(
                 FailureKind::Offline,
                 format!("Could not read OpenAI's response: {error}"),
             )
         })?;
-        Ok((status, body))
+        Ok(TranscriptionResponse {
+            status,
+            body,
+            openai_processing_ms,
+        })
     }
 
     fn response_error(status: StatusCode, body: &str) -> ExternalError {
@@ -497,6 +816,66 @@ impl SpeechTransport for ReqwestOpenAiTransport {
         self.api_key = api_key.trim().to_owned();
     }
 
+    fn prepare_connection(&self) {
+        if self.api_key.is_empty() || self.shared.recently_active(WARM_FRESH_INTERVAL) {
+            return;
+        }
+        if self
+            .shared
+            .warming
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let url = format!("{}/audio/transcriptions", self.api_base);
+        let spawned = std::thread::Builder::new()
+            .name("agentdictate-preconnect".into())
+            .spawn(move || {
+                let _guard = ClearWarming(&shared.warming);
+                let started = Instant::now();
+                let probe = |client: &reqwest::blocking::Client| {
+                    client.head(&url).timeout(PRECONNECT_TIMEOUT).send()
+                };
+                match probe(&shared.client()) {
+                    Ok(response) => {
+                        shared.note_activity();
+                        tracing::info!(
+                            preconnect_ms = started.elapsed().as_millis() as u64,
+                            status = %response.status(),
+                            "transcription connection warmed"
+                        );
+                    }
+                    Err(error) if failed_before_status(&error) => {
+                        tracing::debug!(%error, "rebuilding transcription connection during warmup");
+                        shared.reset_client();
+                        match probe(&shared.client()) {
+                            Ok(response) => {
+                                shared.note_activity();
+                                tracing::info!(
+                                    preconnect_ms = started.elapsed().as_millis() as u64,
+                                    status = %response.status(),
+                                    retried = true,
+                                    "transcription connection warmed"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, "transcription connection warmup failed after retry");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "transcription connection warmup did not finish");
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            self.shared.warming.store(false, Ordering::Release);
+            tracing::debug!(%error, "could not spawn transcription preconnect thread");
+        }
+    }
+
     fn transcribe_audio(
         &mut self,
         mut request: TranscriptionRequest<'_>,
@@ -514,24 +893,23 @@ impl SpeechTransport for ReqwestOpenAiTransport {
             }
         };
         let request_started = Instant::now();
-        let (mut status, mut body) =
-            self.send_transcription(|| transcription_form(&request, &upload))?;
+        let mut response = self.send_transcription(|| transcription_form(&request, &upload))?;
         if request.upload_format.is_none()
             && upload.format == UploadFormat::WebmOpus
-            && rejects_upload_format(status, &body)
+            && rejects_upload_format(response.status, &response.body)
         {
             tracing::warn!(
-                error = %Self::response_error(status, &body),
+                error = %Self::response_error(response.status, &response.body),
                 "OpenAI rejected the compressed audio; retrying with the original WAV"
             );
             upload = wav_upload(request.audio_path)?;
-            (status, body) = self.send_transcription(|| transcription_form(&request, &upload))?;
+            response = self.send_transcription(|| transcription_form(&request, &upload))?;
         }
         let request_ms = request_started.elapsed().as_millis() as u64;
-        if !status.is_success() {
-            return Err(Self::response_error(status, &body));
+        if !response.status.is_success() {
+            return Err(Self::response_error(response.status, &response.body));
         }
-        let text = serde_json::from_str::<Value>(&body)
+        let text = serde_json::from_str::<Value>(&response.body)
             .ok()
             .and_then(|payload| {
                 payload
@@ -554,6 +932,7 @@ impl SpeechTransport for ReqwestOpenAiTransport {
             encode_ms = upload.encode_ms,
             encoded_during_recording = upload.encoded_during_recording,
             request_ms,
+            openai_processing_ms = response.openai_processing_ms,
             transcript_chars = text.chars().count(),
             "transcription request completed"
         );
@@ -802,6 +1181,238 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             &retried[0]
         ));
+    }
+
+    fn resolve_now(
+        resolver: &super::CachedDnsResolver,
+        host: &str,
+    ) -> Result<Vec<std::net::SocketAddr>, String> {
+        struct ThreadWaker(std::thread::Thread);
+        impl std::task::Wake for ThreadWaker {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &std::sync::Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let mut future = resolver.resolve_host(host.to_owned());
+        let waker =
+            std::task::Waker::from(std::sync::Arc::new(ThreadWaker(std::thread::current())));
+        let mut context = std::task::Context::from_waker(&waker);
+        loop {
+            match future.as_mut().poll(&mut context) {
+                std::task::Poll::Ready(Ok(addrs)) => return Ok(addrs.collect()),
+                std::task::Poll::Ready(Err(error)) => return Err(error.to_string()),
+                std::task::Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    #[test]
+    fn dns_cache_serves_fresh_entries_without_repeating_lookups() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(162, 159, 140, 245)), 0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = super::CachedDnsResolver::new(
+            Duration::from_secs(60),
+            Duration::from_secs(3600),
+            Arc::new({
+                let calls = Arc::clone(&calls);
+                move |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![addr])
+                }
+            }),
+        );
+
+        assert_eq!(
+            resolve_now(&resolver, "api.openai.com").unwrap(),
+            vec![addr]
+        );
+        assert_eq!(
+            resolve_now(&resolver, "api.openai.com").unwrap(),
+            vec![addr]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        resolver.invalidate_all();
+        assert_eq!(
+            resolve_now(&resolver, "api.openai.com").unwrap(),
+            vec![addr]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn dns_cache_returns_stale_addresses_immediately_while_refreshing_in_background() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+
+        let first = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(162, 159, 140, 245)), 0);
+        let second = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 66, 0, 243)), 0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (refresh_started_tx, refresh_started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let resolver = super::CachedDnsResolver::new(
+            Duration::from_millis(10),
+            Duration::from_secs(3600),
+            Arc::new({
+                let calls = Arc::clone(&calls);
+                let release_rx = Arc::clone(&release_rx);
+                move |_| {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        Ok(vec![first])
+                    } else {
+                        let _ = refresh_started_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                        Ok(vec![second])
+                    }
+                }
+            }),
+        );
+
+        assert_eq!(
+            resolve_now(&resolver, "api.openai.com").unwrap(),
+            vec![first]
+        );
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Even while the background refresh is blocked, callers get the stale IP immediately.
+        let started = Instant::now();
+        assert_eq!(
+            resolve_now(&resolver, "api.openai.com").unwrap(),
+            vec![first]
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
+        refresh_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background refresh should start");
+        // A second caller while refresh is in flight does not spawn another lookup.
+        assert_eq!(
+            resolve_now(&resolver, "api.openai.com").unwrap(),
+            vec![first]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while resolve_now(&resolver, "api.openai.com").unwrap() != vec![second] {
+            assert!(
+                Instant::now() < deadline,
+                "cache never updated after refresh"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn dns_cache_preserves_working_addresses_when_background_refresh_fails() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+
+        let first = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(162, 159, 140, 245)), 0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (failed_tx, failed_rx) = mpsc::channel();
+        let resolver = super::CachedDnsResolver::new(
+            Duration::from_millis(10),
+            Duration::from_secs(3600),
+            Arc::new({
+                let calls = Arc::clone(&calls);
+                move |_| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(vec![first])
+                    } else {
+                        let _ = failed_tx.send(());
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "dns timeout",
+                        ))
+                    }
+                }
+            }),
+        );
+
+        assert_eq!(
+            resolve_now(&resolver, "api.openai.com").unwrap(),
+            vec![first]
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            resolve_now(&resolver, "api.openai.com").unwrap(),
+            vec![first]
+        );
+        failed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background refresh should run");
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            resolve_now(&resolver, "api.openai.com").unwrap(),
+            vec![first]
+        );
+    }
+
+    #[test]
+    fn dns_cache_coalesces_concurrent_cold_lookups() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(162, 159, 140, 245)), 0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let resolver = Arc::new(super::CachedDnsResolver::new(
+            Duration::from_secs(60),
+            Duration::from_secs(3600),
+            Arc::new({
+                let calls = Arc::clone(&calls);
+                let release_rx = Arc::clone(&release_rx);
+                move |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let _ = started_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                    Ok(vec![addr])
+                }
+            }),
+        ));
+
+        let first = {
+            let resolver = Arc::clone(&resolver);
+            std::thread::spawn(move || resolve_now(&resolver, "api.openai.com").unwrap())
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first lookup should start");
+        let second = {
+            let resolver = Arc::clone(&resolver);
+            std::thread::spawn(move || resolve_now(&resolver, "api.openai.com").unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        release_tx.send(()).unwrap();
+
+        assert_eq!(first.join().unwrap(), vec![addr]);
+        assert_eq!(second.join().unwrap(), vec![addr]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     /// 100 ms of 16 kHz mono s16 silence with a canonical 44-byte header.

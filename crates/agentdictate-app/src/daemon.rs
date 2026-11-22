@@ -592,6 +592,9 @@ where
             key_to_audio_ms = since_key(audio_at),
             "recording ready"
         );
+        // Warm DNS and TLS/HTTP2 in the background while the user speaks, so
+        // stop-to-paste never pays a cold connection or DNS retry stall.
+        self.transcriber.prepare_connection();
         Ok(job)
     }
 
