@@ -1604,27 +1604,66 @@ fn audio_mode_delivers_immediately_without_transcribing_warming_or_deleting_wav(
 }
 
 #[test]
-fn readiness_in_audio_mode_needs_neither_api_key_nor_ffmpeg() {
-    fn without_tools() -> DesktopReadiness {
-        DesktopReadiness {
-            missing_tools: vec![MissingTool::Ffmpeg, MissingTool::Pactl],
-            ..DesktopReadiness::default()
+fn stalled_and_cancelled_audio_recordings_recover_by_delivery_and_refuse_transcription() {
+    #[derive(Clone)]
+    struct NeverTranscribe;
+
+    impl Transcriber for NeverTranscribe {
+        fn transcribe(
+            &mut self,
+            _job: &RecordingJob,
+            _encoding: Option<FinishingEncode>,
+        ) -> Result<Transcript, ExternalError> {
+            panic!("audio-mode recovery must never transcribe")
         }
     }
+
     let directory = tempdir().unwrap();
     let paths = app_paths(directory.path());
     let settings = Settings {
         openai_api_key: String::new(),
         dictation_mode: agentdictate_core::DictationMode::Audio,
-        audio_ducking_enabled: false,
         ..Settings::default()
     };
-    let mut daemon = daemon_with(&paths, settings, FixedTranscriber);
-    daemon.set_desktop_check(without_tools);
+    let mut daemon = daemon_with(&paths, settings, NeverTranscribe);
 
-    let readiness = daemon.snapshot().readiness;
-    assert!(readiness.transcription_key);
-    assert!(readiness.desktop.missing_tools.is_empty());
+    // A stalled audio recording lands in Recovery as audio_only, refuses
+    // transcription retry, and recovers cleanly via retry_delivery (CopyOnly).
+    let stalled = daemon.start_recording().unwrap();
+    assert!(
+        daemon
+            .recorder_event(RecorderEvent::Stalled { job_id: stalled.id })
+            .unwrap()
+            .is_none()
+    );
+    let listed = recoveries(&paths);
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].audio_only);
+    assert_eq!(listed[0].stage, JobStage::Interrupted);
+
+    assert!(daemon.retry_transcription(stalled.id).is_err());
+    assert!(daemon.try_again(stalled.id).is_err());
+
+    let recovered = daemon.retry_delivery(stalled.id).unwrap();
+    assert_eq!(recovered.stage, JobStage::Delivered);
+    assert!(recovered.audio_path.is_file());
+    assert_eq!(daemon.deliverer().methods, [DeliveryMethod::CopyOnly]);
+    assert!(recoveries(&paths).is_empty());
+
+    // A long (> 5 s) cancelled audio recording also refuses transcription and
+    // recovers by file delivery.
+    let cancelled = daemon.start_recording().unwrap();
+    let discarded = daemon.discard_recording().unwrap();
+    assert_eq!(discarded.stage, JobStage::Cancelled);
+    assert!(daemon.retry_transcription(cancelled.id).is_err());
+
+    let copied = daemon.retry_delivery(cancelled.id).unwrap();
+    assert_eq!(copied.stage, JobStage::Delivered);
+    assert!(copied.audio_path.is_file());
+    assert_eq!(
+        daemon.deliverer().methods,
+        [DeliveryMethod::CopyOnly, DeliveryMethod::CopyOnly]
+    );
 }
 
 /// The recorder process of `job_id` exits by itself, as the owner reports it.

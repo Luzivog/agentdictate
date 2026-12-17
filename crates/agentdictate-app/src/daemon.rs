@@ -1317,16 +1317,9 @@ where
         desktop
             .missing_tools
             .retain(|tool| *tool != MissingTool::Pactl || self.settings.audio_ducking_enabled);
-        let audio_only = self.settings.dictation_mode.is_audio();
-        // Audio mode never encodes uploads with ffmpeg and needs no API key.
-        if audio_only {
-            desktop
-                .missing_tools
-                .retain(|tool| *tool != MissingTool::Ffmpeg);
-        }
         Readiness {
             shortcut: self.status.hotkey_readiness(),
-            transcription_key: audio_only || !self.settings.openai_api_key.trim().is_empty(),
+            transcription_key: !self.settings.openai_api_key.trim().is_empty(),
             desktop,
         }
     }
@@ -1417,7 +1410,19 @@ where
         if let Some((notice, job_id)) = announcement {
             tracing::info!(%job_id, ?notice, "dictation ended without a paste");
             if let Some(notifier) = &self.notifier {
-                notifier.notify(notice, job_id);
+                let audio_only = self
+                    .last_dictation
+                    .as_ref()
+                    .filter(|last| last.id == job_id)
+                    .map(RecordingJob::is_audio_only)
+                    .unwrap_or_else(|| {
+                        self.runtime
+                            .job(job_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|job| job.is_audio_only())
+                    });
+                notifier.notify(notice, job_id, audio_only);
             }
         }
     }

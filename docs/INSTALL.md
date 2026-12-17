@@ -6,8 +6,9 @@
   AgentDictate uses for its overlay, focus reading, and clipboard. GNOME on Ubuntu
   24.04 is the tested setup, and Debian 13 uses the same packages.
 - A running PipeWire session and a working systemd user manager.
-- An [OpenAI Platform](https://platform.openai.com/) API key. Transcription is billed
-  to that account.
+- An [OpenAI Platform](https://platform.openai.com/) API key for speech-to-text
+  modes (**Dictate** and **Literal**). Transcription is billed to that account. Not
+  required for **Paste audio** mode.
 - Rust through [rustup](https://rustup.rs/), for building from source. The
   repository pins Rust 1.95.0 in `rust-toolchain.toml`.
 
@@ -102,12 +103,13 @@ Turning **Start AgentDictate when I log in** off only affects future logins.
 
 ## Local data and network use
 
-**What leaves your computer.** Each dictation's audio goes to OpenAI's
-`/v1/audio/transcriptions` endpoint, with the language hint, the context text, and
-your vocabulary spellings, unless you use Literal mode, which sends only the
-language. A request that fails to reach OpenAI is sent once more. **Transcribe
-again** in Recovery and **Try again** on a notification send a saved recording again,
-when you ask.
+**What leaves your computer.** In **Dictate** and **Literal** modes, each dictation's
+audio goes to OpenAI's `/v1/audio/transcriptions` endpoint, with the language hint,
+the context text, and your vocabulary spellings (Literal sends only the language). A
+request that fails to reach OpenAI is sent once more. **Transcribe again** in Recovery
+and **Try again** on a notification send a saved text-mode recording again, when you
+ask. In **Paste audio** mode, audio stays on this computer and no API calls are made,
+including during Recovery.
 
 **What stays on your computer.**
 
@@ -132,8 +134,11 @@ when you ask.
   starts, and as soon as you delete any text, since it still holds every transcript
   from before. To go back to the older version before then, quit AgentDictate and
   put the copy in place of `agentdictate.sqlite`.
-- Audio is deleted after the paste unless **Keep audio recordings** is on. Each
-  daemon start also deletes leftover recordings that no dictation needs.
+- For text modes, audio is deleted after the paste unless **Keep audio recordings**
+  is on. Audio-mode `.wav` files (`audio-*.wav`) stay on disk for at least 24 hours
+  so pasted targets and **Paste last dictation** can read them. Unless **Keep audio
+  recordings** is on, each daemon start deletes leftover text-mode recordings older
+  than 1 hour and audio-mode recordings older than 24 hours that no job needs.
 - Logs can contain transcript text. The newest 14 daily files are kept.
 
 The database, recordings, and logs are not encrypted; Unix permissions protect them.

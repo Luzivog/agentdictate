@@ -76,7 +76,6 @@ fn literal_options_never_include_automatic_corrections() {
 #[test]
 fn audio_mode_round_trips_and_skips_hints_and_normalization() {
     assert_eq!(DictationMode::Audio.to_string(), "Audio");
-    assert_eq!(DictationMode::Audio.as_str(), "audio");
     assert!(DictationMode::Audio.is_audio());
     assert!(!DictationMode::Dictate.is_audio());
     assert!(!DictationMode::Literal.is_audio());

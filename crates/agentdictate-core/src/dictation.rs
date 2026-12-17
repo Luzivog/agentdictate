@@ -22,16 +22,6 @@ pub enum DictationMode {
 }
 
 impl DictationMode {
-    /// The stored name, as config.json and the wire protocol spell it.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Dictate => "dictate",
-            Self::Literal => "literal",
-            Self::Audio => "audio",
-        }
-    }
-
     /// Whether this mode delivers the recorded WAV file directly instead of
     /// transcribing speech to text.
     #[must_use]

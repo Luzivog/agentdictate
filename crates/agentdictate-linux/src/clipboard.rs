@@ -67,7 +67,7 @@ impl ClipboardContent {
                 let uri = file_uri(path);
                 let gnome = "copy\n".len() + uri.len();
                 let uri_list = uri.len() + "\r\n".len();
-                gnome.max(uri_list).max(path.as_os_str().len())
+                gnome.max(uri_list).max(path.to_string_lossy().len())
             }
         }
     }
@@ -151,21 +151,6 @@ impl SelectionOwner {
     ) -> Result<(), ClipboardError> {
         self.publish_content(
             ClipboardContent::Text(text.to_owned()),
-            selections,
-            deadline,
-        )
-    }
-
-    /// Serves `path` as a copied file (`x-special/gnome-copied-files`,
-    /// `text/uri-list`, and path text fallbacks) on exactly `selections`.
-    pub fn publish_file(
-        &mut self,
-        path: &Path,
-        selections: &[ClipboardSelection],
-        deadline: Instant,
-    ) -> Result<(), ClipboardError> {
-        self.publish_content(
-            ClipboardContent::File(path.to_path_buf()),
             selections,
             deadline,
         )

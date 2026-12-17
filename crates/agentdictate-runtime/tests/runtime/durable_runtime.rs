@@ -1387,6 +1387,58 @@ fn audio_only_job_skips_transcription_records_zero_cost_usage_and_retries_delive
         Err(RuntimeError::OperationNotAllowed { .. })
     ));
 
+    // Audio-only jobs must never be accepted for transcription retry.
+    assert!(matches!(
+        runtime.prepare_transcription_retry(job.id),
+        Err(RuntimeError::OperationNotAllowed { .. })
+    ));
+
+    // Audio-only jobs in Captured, Interrupted, and Cancelled stages can all
+    // recover via delivery retry (and are refused by transcription retry).
+    for (name, prepare_stage) in [
+        ("captured", JobStage::Captured),
+        ("interrupted", JobStage::Interrupted),
+        ("cancelled", JobStage::Cancelled),
+    ] {
+        let extra_path = recordings.join(format!("audio-{name}.wav"));
+        std::fs::write(&extra_path, b"RIFFextra").unwrap();
+        let mut req = request(&extra_path, agentdictate_core::AUDIO_ONLY_MODEL);
+        req.options = Some(DictationOptions::from_settings(&Settings {
+            dictation_mode: agentdictate_core::DictationMode::Audio,
+            ..Settings::default()
+        }));
+        let extra = runtime
+            .start_recording(req, &mut crate::support::ReadyRecorder)
+            .unwrap();
+        runtime.capture_recording(extra.id, 6.0).unwrap();
+        match prepare_stage {
+            JobStage::Captured => {}
+            JobStage::Interrupted => {
+                runtime
+                    .interrupt_job(
+                        extra.id,
+                        JobStage::Captured,
+                        JobFailure::new(FailureKind::MicrophoneStalled, "stalled"),
+                    )
+                    .unwrap();
+            }
+            JobStage::Cancelled => {
+                runtime.discard_recording(extra.id, false).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                runtime.prepare_transcription_retry(extra.id),
+                Err(RuntimeError::OperationNotAllowed { .. })
+            ),
+            "{name} audio job must refuse transcription retry"
+        );
+        let ready = runtime.prepare_delivery_retry(extra.id).unwrap();
+        assert_eq!(ready.stage, JobStage::ReadyToDeliver, "{name}");
+        runtime.delete_recovery(extra.id).unwrap();
+    }
+
     // Delivery retry works for audio-only jobs even with empty final_text.
     let retried = runtime.prepare_delivery_retry(job.id).unwrap();
     assert_eq!(retried.stage, JobStage::ReadyToDeliver);
@@ -1461,4 +1513,53 @@ fn startup_cleanup_keeps_audio_mode_wavs_for_24_hours_while_pruning_regular_orph
         !expired_audio.exists(),
         "audio-mode WAV older than 24h is pruned"
     );
+}
+
+#[test]
+fn startup_cleanup_preserves_delivered_audio_mode_wav_while_recording_its_dictation() {
+    let directory = TempDir::new().unwrap();
+    let database_path = directory.path().join("agentdictate.db");
+    let recordings = directory.path().join("recordings");
+    std::fs::create_dir_all(&recordings).unwrap();
+    let audio_path = recordings.join("audio-delivered-crash.wav");
+    std::fs::write(&audio_path, b"RIFFdelivered").unwrap();
+
+    let mut runtime = Runtime::open(&database_path).unwrap();
+    let mut audio_request = request(&audio_path, agentdictate_core::AUDIO_ONLY_MODEL);
+    audio_request.options = Some(DictationOptions::from_settings(&Settings {
+        dictation_mode: agentdictate_core::DictationMode::Audio,
+        ..Settings::default()
+    }));
+    let job = runtime
+        .start_recording(audio_request, &mut crate::support::ReadyRecorder)
+        .unwrap();
+    runtime.capture_recording(job.id, 9.0).unwrap();
+    let ready = runtime.mark_audio_ready(job.id).unwrap();
+    let mut deliverer = CountingSubmittedDeliverer { attempts: 0 };
+    // Deliver without calling complete_delivered, simulating a crash right after paste.
+    let delivered = runtime
+        .deliver_ready(
+            ready,
+            DeliveryMethod::Paste,
+            &mut HeadlessDeliveryGate,
+            &mut deliverer,
+        )
+        .unwrap();
+    assert_eq!(delivered.stage, JobStage::Delivered);
+
+    let cleanup = runtime
+        .clean_up_finished_jobs(&Settings::default(), &recordings)
+        .unwrap();
+
+    assert_eq!(cleanup.recorded_deliveries, 1);
+    assert_eq!(cleanup.removed_jobs, 1);
+    assert_eq!(cleanup.removed_recordings, 0);
+    assert!(
+        audio_path.is_file(),
+        "delivered audio-mode WAV must not be deleted during startup cleanup"
+    );
+    assert!(runtime.job(job.id).unwrap().is_none());
+    let usage = runtime.usage().unwrap();
+    assert_eq!(usage.all_time.dictations, 1);
+    assert_eq!(usage.all_time.estimated_cost, 0.0);
 }

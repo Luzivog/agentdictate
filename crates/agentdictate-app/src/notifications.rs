@@ -85,27 +85,48 @@ pub struct Notification {
 }
 
 impl Notification {
-    /// The notification for `notice` about the dictation `job_id`.
+    /// The notification for `notice` about the dictation `job_id`. Audio-mode
+    /// dictations never offer `TryAgain` (which transcribes with OpenAI); they
+    /// offer `PasteAgain` instead when audio was captured.
     #[must_use]
-    pub fn for_notice(notice: DictationNotice, job_id: JobId) -> Self {
+    pub fn for_notice(notice: DictationNotice, job_id: JobId, audio_only: bool) -> Self {
         let wording = notice_wording(notice);
         let (actions, transient) = match notice {
             DictationNotice::Copied => (vec![NotificationAction::PasteAgain(job_id)], true),
             DictationNotice::NothingHeard | DictationNotice::PasteUnavailable => (Vec::new(), true),
             DictationNotice::Failed { failure } => {
-                let fix = match failure {
-                    FailureKind::Offline
-                    | FailureKind::RateLimited
-                    | FailureKind::ProviderError
-                    | FailureKind::NoSpeech
-                    | FailureKind::MicrophoneStalled
-                    | FailureKind::Unexpected => Some(NotificationAction::TryAgain(job_id)),
-                    // The text is transcribed; only its paste failed.
-                    FailureKind::PasteNotConfirmed => Some(NotificationAction::PasteAgain(job_id)),
-                    // The key must be fixed first, or nothing was recorded.
-                    FailureKind::CredentialMissing
-                    | FailureKind::CredentialRejected
-                    | FailureKind::MicrophoneUnavailable => None,
+                let fix = if audio_only {
+                    match failure {
+                        FailureKind::MicrophoneStalled
+                        | FailureKind::Unexpected
+                        | FailureKind::PasteNotConfirmed => {
+                            Some(NotificationAction::PasteAgain(job_id))
+                        }
+                        FailureKind::Offline
+                        | FailureKind::CredentialMissing
+                        | FailureKind::CredentialRejected
+                        | FailureKind::RateLimited
+                        | FailureKind::ProviderError
+                        | FailureKind::NoSpeech
+                        | FailureKind::MicrophoneUnavailable => None,
+                    }
+                } else {
+                    match failure {
+                        FailureKind::Offline
+                        | FailureKind::RateLimited
+                        | FailureKind::ProviderError
+                        | FailureKind::NoSpeech
+                        | FailureKind::MicrophoneStalled
+                        | FailureKind::Unexpected => Some(NotificationAction::TryAgain(job_id)),
+                        // The text is transcribed; only its paste failed.
+                        FailureKind::PasteNotConfirmed => {
+                            Some(NotificationAction::PasteAgain(job_id))
+                        }
+                        // The key must be fixed first, or nothing was recorded.
+                        FailureKind::CredentialMissing
+                        | FailureKind::CredentialRejected
+                        | FailureKind::MicrophoneUnavailable => None,
+                    }
                 };
                 (
                     fix.into_iter()
@@ -173,8 +194,10 @@ impl Notifier {
     }
 
     /// Shows `notice` about the dictation `job_id`. Never blocks.
-    pub fn notify(&self, notice: DictationNotice, job_id: JobId) {
-        let _ = self.notices.send(Notification::for_notice(notice, job_id));
+    pub fn notify(&self, notice: DictationNotice, job_id: JobId, audio_only: bool) {
+        let _ = self
+            .notices
+            .send(Notification::for_notice(notice, job_id, audio_only));
     }
 
     /// Routes a click on `key` of notification `id`; see
@@ -313,6 +336,7 @@ mod tests {
                 failure: FailureKind::Offline,
             },
             job_id,
+            false,
         );
         assert_eq!(offline.summary, "Couldn't reach OpenAI");
         assert_eq!(
@@ -329,12 +353,29 @@ mod tests {
                 failure: FailureKind::CredentialMissing,
             },
             job_id,
+            false,
         );
         assert_eq!(no_key.actions, [NotificationAction::OpenWindow]);
 
-        let copied = Notification::for_notice(DictationNotice::Copied, job_id);
+        let copied = Notification::for_notice(DictationNotice::Copied, job_id, false);
         assert_eq!(copied.actions, [NotificationAction::PasteAgain(job_id)]);
         assert!(copied.transient);
+
+        let stalled_audio = Notification::for_notice(
+            DictationNotice::Failed {
+                failure: FailureKind::MicrophoneStalled,
+            },
+            job_id,
+            true,
+        );
+        assert_eq!(
+            stalled_audio.actions,
+            [
+                NotificationAction::PasteAgain(job_id),
+                NotificationAction::OpenWindow
+            ]
+        );
+        assert!(!stalled_audio.transient);
     }
 
     #[test]

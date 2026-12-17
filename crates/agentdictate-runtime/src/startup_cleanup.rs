@@ -93,12 +93,13 @@ impl Runtime {
     /// Removes finished jobs left in the job table and recordings no job
     /// needs, then applies the retention rules. Delivered jobs get their
     /// dictation recorded exactly once, as `Runtime::complete_delivered`
-    /// records it. Audio of finished jobs is deleted first, unless
-    /// `preserve_temp_audio` keeps it; the user deleted `deleted` jobs, so
-    /// their audio always goes. With `preserve_temp_audio` off, `.wav` files
-    /// in `recordings` that no job owns and that are older than an hour are
-    /// deleted too; a live recording always owns a job row, so it is never
-    /// one of them.
+    /// records it. Audio of finished text-mode jobs is deleted first, unless
+    /// `preserve_temp_audio` keeps it; delivered `audio-*.wav` files stay on
+    /// disk until the 24-hour orphan window passes; the user deleted `deleted`
+    /// jobs, so their audio always goes. With `preserve_temp_audio` off,
+    /// `.wav` files in `recordings` that no job owns are deleted once older
+    /// than 1 hour (or 24 hours for `audio-*.wav`); a live recording always
+    /// owns a job row, so it is never one of them.
     pub fn clean_up_finished_jobs(
         &mut self,
         settings: &Settings,

@@ -9,8 +9,7 @@ use crate::HotkeyReadiness;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Readiness {
     pub shortcut: HotkeyReadiness,
-    /// Whether transcription credentials are ready (an OpenAI API key is saved,
-    /// or audio mode is active and needs no API key).
+    /// Whether an OpenAI API key is saved.
     pub transcription_key: bool,
     pub desktop: DesktopReadiness,
 }

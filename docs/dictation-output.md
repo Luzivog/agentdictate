@@ -19,13 +19,16 @@ Older jobs without a snapshot use the current settings.
 - **Literal** sends only the language hint and applies no corrections.
   Use it for exact strings whose spelling you cannot predict. Speech recognition
   still cannot guarantee exact characters.
+- **Paste audio** records audio locally and pastes the `.wav` file directly into the
+  focused app (for example a browser, Electron app, or chat input) with no speech-to-text
+  API call, no Opus encoding, and no normalization. It requires no OpenAI API key.
 
-To make Literal the default, turn on **Exact mode** under **Settings**, **Show
-advanced settings**. For one recording, choose **Start literal dictation** in the
-tray, or start it from a terminal, and stop it with the normal shortcut:
+Choose the default under **Settings**, **Output mode**. For one recording, choose
+**Start literal dictation** or **Record & paste audio** in the tray, or start it from
+a terminal, and stop it with the normal shortcut:
 
 ```bash
-agentdictate start --mode literal
+agentdictate start --mode dictate|literal|audio
 agentdictate stop
 ```
 
@@ -193,15 +196,17 @@ language is sent as a `languages[]` hint.
   shortcut has been sent, AgentDictate never sends it again on its own.
 
 Recovery lives in the **History** page. **Transcribe again** and **Paste again** copy
-the text to the clipboard instead of pasting, because AgentDictate's own window has
+the text (or the `.wav` file for an audio-mode recording, which is never sent to
+OpenAI) to the clipboard instead of pasting, because AgentDictate's own window has
 the focus. Press Ctrl+V where you want it. An item nobody retries or deletes expires
 7 days after it last changed, with its audio unless **Keep audio recordings** is on;
 each item says when.
 
 A recording longer than 5 seconds that you cancelled with Esc is not a failure, so it
 stays out of Recovery. History keeps it for 24 hours behind one line, such as "3
-cancelled recordings · kept for a day": **Show** lists them, **Transcribe** copies the
-text like a Recovery retry, and **Delete** removes the recording at once.
+cancelled recordings · kept for a day": **Show** lists them, **Transcribe** (or **Copy
+audio** for an audio-mode recording) copies the result like a Recovery retry, and
+**Delete** removes the recording at once.
 
 ## Evaluate a change
 

@@ -213,7 +213,7 @@ fn a_failed_dictation_is_announced_once_and_a_retry_from_the_window_is_not() {
     assert_eq!(fake_overlay.notices_before(next.id), [failed]);
     drop(daemon);
     let shown = notifications.iter().collect::<Vec<_>>();
-    assert_eq!(shown, [Notification::for_notice(failed, started.id)]);
+    assert_eq!(shown, [Notification::for_notice(failed, started.id, false)]);
     assert_eq!(shown[0].summary, "Couldn't reach OpenAI");
 }
 
@@ -233,7 +233,8 @@ fn a_quiet_recording_is_announced_as_nothing_heard() {
         notifications.iter().collect::<Vec<_>>(),
         [Notification::for_notice(
             DictationNotice::NothingHeard,
-            started.id
+            started.id,
+            false,
         )]
     );
 }
@@ -256,7 +257,8 @@ fn paste_again_of_a_deleted_dictation_says_it_cannot() {
         notifications.iter().collect::<Vec<_>>(),
         [Notification::for_notice(
             DictationNotice::PasteUnavailable,
-            started.id
+            started.id,
+            false,
         )]
     );
 }
@@ -323,10 +325,49 @@ fn a_dictation_is_pasted_once_and_says_copied_whenever_the_paste_is_not_confirme
         assert_eq!(
             notifications.iter().collect::<Vec<_>>(),
             notice
-                .map(|notice| Notification::for_notice(notice, started.id))
+                .map(|notice| Notification::for_notice(notice, started.id, false))
                 .into_iter()
                 .collect::<Vec<_>>(),
             "{focus:?} {consumed} {waited:?}"
         );
     }
+}
+
+#[test]
+fn a_stalled_audio_recording_offers_paste_again_instead_of_try_again() {
+    let directory = tempdir().unwrap();
+    let paths = AppPaths::isolated(directory.path());
+    let (notifier, notifications) = forwarding_notifier();
+    let mut daemon = daemon_with(&paths, super::support::FixedTranscriber, SubmittedDelivery);
+    daemon.set_notifier(notifier);
+    let started = daemon
+        .start_recording_in_mode(Some(agentdictate_core::DictationMode::Audio))
+        .unwrap();
+
+    assert!(
+        daemon
+            .recorder_event(agentdictate_app::RecorderEvent::Stalled { job_id: started.id })
+            .unwrap()
+            .is_none()
+    );
+    drop(daemon);
+
+    let shown = notifications.iter().collect::<Vec<_>>();
+    assert_eq!(
+        shown,
+        [Notification::for_notice(
+            DictationNotice::Failed {
+                failure: FailureKind::MicrophoneStalled,
+            },
+            started.id,
+            true,
+        )]
+    );
+    assert_eq!(
+        shown[0].actions,
+        [
+            agentdictate_app::NotificationAction::PasteAgain(started.id),
+            agentdictate_app::NotificationAction::OpenWindow,
+        ]
+    );
 }

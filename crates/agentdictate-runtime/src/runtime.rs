@@ -299,10 +299,18 @@ impl Runtime {
 
     /// Moves a Recovery item back to `transcribing` after an explicit
     /// "Transcribe again". A raw transcript an earlier attempt stored is
-    /// kept, so it is not paid for twice. A job whose paste may already have
-    /// reached an application is refused.
+    /// kept, so it is not paid for twice. Audio-mode jobs and jobs whose paste
+    /// may already have reached an application are refused.
     pub fn prepare_transcription_retry(&mut self, id: JobId) -> Result<RecordingJob, RuntimeError> {
         let current = self.job(id)?.ok_or(RuntimeError::JobNotFound(id))?;
+        if current.is_audio_only() {
+            return Err(RuntimeError::OperationNotAllowed {
+                operation: "retry transcription for",
+                job_id: id,
+                stage: current.stage,
+                reason: "audio-mode recordings are delivered as files, not transcribed",
+            });
+        }
         if current.delivery_status == DeliveryStatus::Ambiguous {
             return Err(RuntimeError::OperationNotAllowed {
                 operation: "retry transcription for",
@@ -446,13 +454,23 @@ impl Runtime {
                 reason: "the previous paste attempt has no durable outcome yet",
             });
         }
-        let has_deliverable = if current.is_audio_only() {
+        let audio_only = current.is_audio_only();
+        let has_deliverable = if audio_only {
             !current.audio_path.as_os_str().is_empty() && current.audio_path.is_file()
         } else {
             !current.final_text.trim().is_empty()
         };
-        if !has_deliverable
-            || matches!(
+        let stage_disallowed = if audio_only {
+            matches!(
+                current.stage,
+                JobStage::Starting
+                    | JobStage::Recording
+                    | JobStage::Transcribing
+                    | JobStage::Delivered
+                    | JobStage::Deleted
+            )
+        } else {
+            matches!(
                 current.stage,
                 JobStage::Starting
                     | JobStage::Recording
@@ -461,9 +479,12 @@ impl Runtime {
                     | JobStage::Delivered
                     | JobStage::Deleted
             )
-        {
-            let reason = if current.is_audio_only() && !has_deliverable {
+        };
+        if !has_deliverable || stage_disallowed {
+            let reason = if audio_only && !has_deliverable {
                 "the recorded audio file is no longer available"
+            } else if audio_only {
+                "the audio recording is not in a recoverable delivery state"
             } else {
                 "the job does not have a recoverable stored transcript"
             };

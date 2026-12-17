@@ -50,6 +50,9 @@ pub enum RecoveryStage {
     /// Discarded with Esc; transcribing it anyway is the user's choice.
     /// History lists it under cancelled recordings, not under Recovery.
     Cancelled,
+    /// An audio-mode recording discarded with Esc; copying the WAV file is the
+    /// user's choice and never calls OpenAI.
+    CancelledAudio,
 }
 
 impl RecoveryStage {
@@ -58,7 +61,7 @@ impl RecoveryStage {
         match self {
             Self::Transcription => "Needs transcription",
             Self::Delivery => "Ready to paste",
-            Self::Cancelled => "Cancelled",
+            Self::Cancelled | Self::CancelledAudio => "Cancelled",
         }
     }
 
@@ -67,6 +70,7 @@ impl RecoveryStage {
             Self::Transcription => "Transcribe again",
             Self::Delivery => "Paste again",
             Self::Cancelled => "Transcribe",
+            Self::CancelledAudio => "Copy audio",
         }
     }
 }
@@ -88,7 +92,8 @@ pub struct RecoveryItemViewModel {
 }
 
 impl RecoveryItemViewModel {
-    /// Presents a Recovery item with times on `now`'s clock. Stored text
+    /// Presents a Recovery item with times on `now`'s clock. Audio-mode jobs
+    /// always recover by file delivery (never transcription). Stored text
     /// that failed to paste offers "Paste again"; anything else is
     /// transcribed again.
     pub fn from_snapshot<Tz: TimeZone>(entry: &RecoverySnapshot, now: &DateTime<Tz>) -> Self
@@ -96,18 +101,18 @@ impl RecoveryItemViewModel {
         Tz::Offset: std::fmt::Display,
     {
         let has_text = !entry.final_text.trim().is_empty();
-        let has_deliverable = if entry.audio_only {
-            entry.audio_present
-        } else {
-            has_text
-        };
-        let stage = match entry.stage {
-            JobStage::Cancelled => RecoveryStage::Cancelled,
-            JobStage::ReadyToDeliver | JobStage::Failed if has_deliverable => {
-                RecoveryStage::Delivery
+        let stage = if entry.audio_only {
+            match entry.stage {
+                JobStage::Cancelled => RecoveryStage::CancelledAudio,
+                _ => RecoveryStage::Delivery,
             }
-            _ if has_deliverable && entry.delivery_ambiguous => RecoveryStage::Delivery,
-            _ => RecoveryStage::Transcription,
+        } else {
+            match entry.stage {
+                JobStage::Cancelled => RecoveryStage::Cancelled,
+                JobStage::ReadyToDeliver | JobStage::Failed if has_text => RecoveryStage::Delivery,
+                _ if has_text && entry.delivery_ambiguous => RecoveryStage::Delivery,
+                _ => RecoveryStage::Transcription,
+            }
         };
         let reason = crate::recovery_reason(entry.failure, entry.error_message.as_deref());
         let advice = reason.as_ref().and_then(|reason| reason.advice);
@@ -318,9 +323,12 @@ impl HistoryViewModel {
         search: String,
         has_more: bool,
     ) -> Self {
-        let (cancelled, failed) = recovery_items
-            .into_iter()
-            .partition(|item| item.stage == RecoveryStage::Cancelled);
+        let (cancelled, failed) = recovery_items.into_iter().partition(|item| {
+            matches!(
+                item.stage,
+                RecoveryStage::Cancelled | RecoveryStage::CancelledAudio
+            )
+        });
         Self {
             transcript_count,
             search,

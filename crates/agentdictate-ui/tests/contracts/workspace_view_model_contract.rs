@@ -115,6 +115,38 @@ fn recovery_items_offer_the_retry_their_state_needs_and_say_when_they_expire() {
     assert_eq!(history.recovery.item_count, 3);
     assert_eq!(history.recovery.detail, "3 recordings need your attention");
 
+    // Audio-only recovery items always offer file delivery, never transcription.
+    let audio_item = |stage, lifetime| RecoverySnapshot {
+        audio_only: true,
+        ..item(stage, "", lifetime)
+    };
+    let audio_recoveries = [
+        audio_item(JobStage::Cancelled, TimeDelta::days(1)),
+        audio_item(JobStage::Interrupted, TimeDelta::days(7)),
+        audio_item(JobStage::Captured, TimeDelta::days(7)),
+        audio_item(JobStage::ReadyToDeliver, TimeDelta::days(7)),
+        audio_item(JobStage::Failed, TimeDelta::days(7)),
+    ];
+    let audio_history = HistoryViewModel::from_snapshots(
+        &audio_recoveries,
+        &HistoryPageSnapshot::default(),
+        &now(),
+    );
+    assert_eq!(audio_history.cancelled.len(), 1);
+    assert_eq!(
+        audio_history.cancelled[0].stage,
+        RecoveryStage::CancelledAudio
+    );
+    assert_eq!(
+        audio_history.cancelled[0].primary_action_label(),
+        "Copy audio"
+    );
+    assert_eq!(audio_history.recovery.item_count, 4);
+    for recovered in &audio_history.recovery.items {
+        assert_eq!(recovered.stage, RecoveryStage::Delivery);
+        assert_eq!(recovered.primary_action_label(), "Paste again");
+    }
+
     let [paste, transcribe, offline] = &history.recovery.items[..] else {
         panic!("every failed dictation is listed");
     };

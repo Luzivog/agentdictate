@@ -269,7 +269,9 @@ impl WorkspaceClient {
                     RecoveryStage::Transcription | RecoveryStage::Cancelled => {
                         ClientCommandKind::RetryTranscription { job_id }
                     }
-                    RecoveryStage::Delivery => ClientCommandKind::RetryDelivery { job_id },
+                    RecoveryStage::Delivery | RecoveryStage::CancelledAudio => {
+                        ClientCommandKind::RetryDelivery { job_id }
+                    }
                 }
             }
             WorkspaceAction::DeleteRecovery { id } => ClientCommandKind::DeleteRecovery {

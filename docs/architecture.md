@@ -367,7 +367,7 @@ AgentDictate creates its own directories with mode 0700. `XDG_CONFIG_HOME`,
 | `~/.local/share/systemd/user/agentdictated.service` | The daemon's user unit, written by the app when its text changes |
 | `~/.local/share/agentdictate/agentdictate.sqlite` | In-flight and Recovery jobs, and completed dictations: their usage numbers, and their text for History |
 | `~/.local/share/agentdictate/agentdictate.sqlite.pre-v<N>` | A copy of the database from before it migrated to schema version N, kept until the next daemon start or until any text is deleted |
-| `~/.local/share/agentdictate/recordings/` | WAV files of in-flight, recoverable, and preserved dictations |
+| `~/.local/share/agentdictate/recordings/` | WAV files of in-flight, recoverable, preserved, and recently pasted audio-mode (`audio-*.wav`, kept at least 24 hours) dictations |
 | `~/.local/share/agentdictate/native-access/` | The input-access rule and guide from `install.sh`, and the helper `setup-access` writes |
 | `~/.local/state/agentdictate/logs/` | Daily logs, 14 files each: `agentdictated.log.*` for the daemon and overlay, `agentdictate.log.*` for the settings window |
 | `~/.local/state/agentdictate/ducking.json` | Present only while ducking has lowered an output, so a crash can be undone at the next start |
