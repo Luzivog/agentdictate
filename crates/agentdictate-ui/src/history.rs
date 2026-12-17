@@ -96,10 +96,17 @@ impl RecoveryItemViewModel {
         Tz::Offset: std::fmt::Display,
     {
         let has_text = !entry.final_text.trim().is_empty();
+        let has_deliverable = if entry.audio_only {
+            entry.audio_present
+        } else {
+            has_text
+        };
         let stage = match entry.stage {
             JobStage::Cancelled => RecoveryStage::Cancelled,
-            JobStage::ReadyToDeliver | JobStage::Failed if has_text => RecoveryStage::Delivery,
-            _ if has_text && entry.delivery_ambiguous => RecoveryStage::Delivery,
+            JobStage::ReadyToDeliver | JobStage::Failed if has_deliverable => {
+                RecoveryStage::Delivery
+            }
+            _ if has_deliverable && entry.delivery_ambiguous => RecoveryStage::Delivery,
             _ => RecoveryStage::Transcription,
         };
         let reason = crate::recovery_reason(entry.failure, entry.error_message.as_deref());

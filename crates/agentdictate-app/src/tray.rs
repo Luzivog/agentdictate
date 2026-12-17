@@ -19,6 +19,7 @@ pub enum TrayAction {
     /// which.
     ToggleDictation,
     StartLiteral,
+    StartAudio,
     /// Pastes the last dictation again into the focused app.
     PasteLast,
     /// Discards a recording, or stops waiting for a transcription, whose
@@ -54,6 +55,7 @@ impl ksni::Tray for AgentDictateTray {
         let toggle_actions = self.actions.clone();
         let quit_actions = self.actions.clone();
         let literal_actions = self.actions.clone();
+        let audio_actions = self.actions.clone();
         let paste_actions = self.actions.clone();
         let cancel_actions = self.actions.clone();
         vec![
@@ -83,6 +85,14 @@ impl ksni::Tray for AgentDictateTray {
                 label: "Start literal dictation".into(),
                 activate: Box::new(move |_| {
                     let _ = literal_actions.send(TrayAction::StartLiteral);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Record & paste audio".into(),
+                activate: Box::new(move |_| {
+                    let _ = audio_actions.send(TrayAction::StartAudio);
                 }),
                 ..Default::default()
             }
@@ -186,6 +196,7 @@ fn execute_tray_action(
         TrayAction::PasteLast => return Ok(handle.paste_last()?),
         TrayAction::ToggleDictation => Trigger::TrayToggle,
         TrayAction::StartLiteral => Trigger::TrayStartLiteral,
+        TrayAction::StartAudio => Trigger::TrayStartAudio,
         TrayAction::Cancel => Trigger::TrayCancel,
     };
     match handle.trigger(trigger) {

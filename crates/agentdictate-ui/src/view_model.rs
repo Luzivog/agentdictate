@@ -1,5 +1,6 @@
 use agentdictate_core::{
-    AppSnapshot, DesktopReadiness, ExposedInput, HotkeyReadiness, MissingTool, Readiness,
+    AppSnapshot, DesktopReadiness, DictationMode, ExposedInput, HotkeyReadiness, MissingTool,
+    Readiness,
 };
 
 use crate::{HistoryViewModel, Route, WorkspaceViewModel, needs_setup};
@@ -92,10 +93,11 @@ fn shell_quoted(text: &str) -> String {
 
 impl HomeStatus {
     /// What Home says about `readiness`, with `shortcut` the configured
-    /// shortcut's label. What stops dictation comes first, then what puts
-    /// your keyboard at risk, then what only makes it worse.
+    /// shortcut's label and `dictation_mode` the active output mode. What stops
+    /// dictation comes first, then what puts your keyboard at risk, then what
+    /// only makes it worse.
     #[must_use]
-    pub fn new(readiness: &Readiness, shortcut: &str) -> Self {
+    pub fn new(readiness: &Readiness, shortcut: &str, dictation_mode: DictationMode) -> Self {
         let Readiness {
             shortcut: listener,
             transcription_key,
@@ -106,13 +108,14 @@ impl HomeStatus {
                     missing_tools,
                 },
         } = readiness;
+        let audio_only = dictation_mode.is_audio();
         let missing = |tool| missing_tools.contains(&tool);
         let fix = if let HotkeyReadiness::Unavailable { .. } = listener {
             ReadinessFix::in_setup(
                 "The shortcut isn't working",
                 "AgentDictate can't read your keyboard yet. Setup can give it access.",
             )
-        } else if !transcription_key {
+        } else if !audio_only && !transcription_key {
             ReadinessFix::in_setup(
                 "Add your OpenAI API key",
                 "AgentDictate turns your speech into text with OpenAI.",
@@ -136,7 +139,7 @@ impl HomeStatus {
                     exposed_input_detail(exposed),
                 )
             }
-        } else if missing(MissingTool::Ffmpeg) {
+        } else if !audio_only && missing(MissingTool::Ffmpeg) {
             ReadinessFix::new(
                 "Install ffmpeg for faster results",
                 "Without ffmpeg, recordings upload uncompressed, which takes longer.",
@@ -180,8 +183,8 @@ impl ShellViewModel {
 
     /// The window as it opens on the daemon's `snapshot`: on Setup while
     /// dictation can't work yet, otherwise on Home.
-    pub fn from_app_snapshot(snapshot: AppSnapshot) -> Self {
-        let route = if needs_setup(&snapshot.readiness) {
+    pub fn from_app_snapshot(snapshot: AppSnapshot, dictation_mode: DictationMode) -> Self {
+        let route = if needs_setup(&snapshot.readiness, dictation_mode) {
             Route::Setup
         } else {
             Route::Home

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use agentdictate_core::{ApiKeyCheck, HotkeyReadiness, MicrophoneCheck, Readiness};
+use agentdictate_core::{ApiKeyCheck, DictationMode, HotkeyReadiness, MicrophoneCheck, Readiness};
 
 use crate::UiActionError;
 
@@ -27,10 +27,11 @@ pub trait SetupActions: Send + Sync {
 pub type SetupSink = Arc<dyn SetupActions>;
 
 /// Whether the window opens on Setup: dictation can't work yet because the
-/// API key is missing, or AgentDictate can't read the shortcut or paste.
+/// API key is missing (outside audio mode), or AgentDictate can't read the
+/// shortcut or paste.
 #[must_use]
-pub fn needs_setup(readiness: &Readiness) -> bool {
-    !readiness.transcription_key || !has_input_access(readiness)
+pub fn needs_setup(readiness: &Readiness, dictation_mode: DictationMode) -> bool {
+    (!dictation_mode.is_audio() && !readiness.transcription_key) || !has_input_access(readiness)
 }
 
 /// Whether AgentDictate can read the shortcut and paste. The shortcut

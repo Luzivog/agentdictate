@@ -12,7 +12,7 @@ use agentdictate_runtime::{FinishedJobCleanup, Runtime, load_settings, save_sett
 
 use crate::{
     AppPaths, Daemon, DaemonDeliverer, OpenAiKeyCheck, OverlayController, ProcessingTicket,
-    RecorderEvent, RecordingController, ReqwestOpenAiTransport, SystemDeliverer,
+    RecorderEvent, RecordingController, ReqwestOpenAiTransport, StopOutcome, SystemDeliverer,
     SystemRecordingController, Transcriber, TranscriptionPipeline,
     microphone_test::{MICROPHONE_TEST_FILE, Microphone},
     startup::LoginStartup,
@@ -218,7 +218,10 @@ where
                 .map_err(Into::into),
             ClientCommandKind::StopRecording => daemon
                 .stop_recording()
-                .map(|ticket| (Reply::Snapshot, Followup::Process(ticket)))
+                .map(|outcome| match outcome {
+                    StopOutcome::Transcribe(ticket) => (Reply::Snapshot, Followup::Process(ticket)),
+                    StopOutcome::Delivered(_) => (Reply::Snapshot, Followup::None),
+                })
                 .map_err(Into::into),
             // Cancels a recording, or detaches the transcription in progress.
             ClientCommandKind::Cancel if daemon.is_processing() => daemon

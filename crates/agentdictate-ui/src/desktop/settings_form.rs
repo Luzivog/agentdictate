@@ -23,6 +23,7 @@ use super::{
 /// A row on the Settings screen: where a change's "Saved ✓" or refusal shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettingRow {
+    OutputMode,
     ApiKey,
     Language,
     Shortcut,
@@ -30,7 +31,6 @@ pub(super) enum SettingRow {
     KeepTranscripts,
     StartOnLogin,
     AboutYourWork,
-    ExactMode,
     PasteMethod,
     StopAfter,
     HowMuchToLower,

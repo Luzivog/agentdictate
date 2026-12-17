@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use agentdictate_core::{JobId, PasteShortcut, Settings};
 use agentdictate_linux::{
     audio_ducking::{PlaybackDucker, SystemPactl},
-    clipboard::{ClipboardError, ClipboardSelection, SelectionOwner},
+    clipboard::{ClipboardContent, ClipboardError, ClipboardSelection, SelectionOwner},
     command::{PlatformExecutable, PlatformTool, SystemCommandRunner},
     focus::{FocusError, observe_x11_focus},
     injection::{PasteInjector, wait_for_released_modifiers},
@@ -130,6 +130,7 @@ enum RecorderOwnerCommand {
     Start {
         job_id: JobId,
         audio_path: PathBuf,
+        encode_opus: bool,
         deadline: Instant,
         limits: RecorderLimits,
         reply: SyncSender<Result<(), String>>,
@@ -180,6 +181,7 @@ impl RecorderOwner {
         &self,
         job_id: JobId,
         audio_path: PathBuf,
+        encode_opus: bool,
         deadline: Instant,
         limits: RecorderLimits,
     ) -> Result<(), ExternalError> {
@@ -188,6 +190,7 @@ impl RecorderOwner {
             .send(RecorderOwnerCommand::Start {
                 job_id,
                 audio_path,
+                encode_opus,
                 deadline,
                 limits,
                 reply,
@@ -257,6 +260,7 @@ fn recorder_owner_loop(
             Some(RecorderOwnerCommand::Start {
                 job_id,
                 audio_path,
+                encode_opus,
                 deadline,
                 limits,
                 reply,
@@ -285,11 +289,13 @@ fn recorder_owner_loop(
                 let _ = reply.send(result);
                 // Started after the reply, so they never delay the recording.
                 if started && let Some(recording) = &mut active {
-                    recording.encoder = OpusEncoder::start(ffmpeg, &audio_path)
-                        .inspect_err(|error| {
-                            tracing::warn!(%job_id, %error, "could not encode during the recording; the saved audio will be encoded");
-                        })
-                        .ok();
+                    if encode_opus {
+                        recording.encoder = OpusEncoder::start(ffmpeg, &audio_path)
+                            .inspect_err(|error| {
+                                tracing::warn!(%job_id, %error, "could not encode during the recording; the saved audio will be encoded");
+                            })
+                            .ok();
+                    }
                     log_source(job_id, pactl.clone());
                 }
             }
@@ -460,6 +466,7 @@ impl Recorder for SystemRecordingController {
         let started = self.recorder.begin(
             job.id,
             job.audio_path.clone(),
+            !job.is_audio_only(),
             Instant::now() + RECORDER_START_TIMEOUT,
             self.limits(),
         );
@@ -515,32 +522,32 @@ type FocusReader = fn(Instant) -> Result<X11FocusObservation, FocusError>;
 
 /// The X selections a delivery publishes to; tests substitute a fake.
 trait Selections: Send {
-    /// Serves `text` on exactly `selections` once the X server confirms
+    /// Serves `content` on exactly `selections` once the X server confirms
     /// AgentDictate owns them.
-    fn publish(
+    fn publish_content(
         &mut self,
-        text: &str,
+        content: ClipboardContent,
         selections: &[ClipboardSelection],
         deadline: Instant,
     ) -> Result<(), ClipboardError>;
 
-    /// When an application requested the text at or after `since`, waiting
-    /// until `until` for it.
-    fn text_requested_since(&self, since: Instant, until: Instant) -> Option<Instant>;
+    /// When an application requested the published content at or after `since`,
+    /// waiting until `until` for it.
+    fn content_requested_since(&self, since: Instant, until: Instant) -> Option<Instant>;
 }
 
 impl Selections for SelectionOwner {
-    fn publish(
+    fn publish_content(
         &mut self,
-        text: &str,
+        content: ClipboardContent,
         selections: &[ClipboardSelection],
         deadline: Instant,
     ) -> Result<(), ClipboardError> {
-        SelectionOwner::publish(self, text, selections, deadline)
+        SelectionOwner::publish_content(self, content, selections, deadline)
     }
 
-    fn text_requested_since(&self, since: Instant, until: Instant) -> Option<Instant> {
-        SelectionOwner::text_requested_since(self, since, until)
+    fn content_requested_since(&self, since: Instant, until: Instant) -> Option<Instant> {
+        SelectionOwner::content_requested_since(self, since, until)
     }
 }
 
@@ -582,25 +589,47 @@ impl SystemDeliverer {
         }
     }
 
-    fn publish_delivery_text(
+    fn publish_delivery(
         &mut self,
-        text: &str,
+        job: &RecordingJob,
         deadline: Instant,
     ) -> Result<(), ClipboardError> {
+        if job.is_audio_only() {
+            return self.selections.publish_content(
+                ClipboardContent::File(job.audio_path.clone()),
+                &[ClipboardSelection::Clipboard],
+                deadline,
+            );
+        }
         let selections: &[ClipboardSelection] = match self.shortcut_mode {
             // Automatic mode's Shift+Insert pastes the primary selection in
             // terminals and the clipboard everywhere else.
             ShortcutMode::Auto => &[ClipboardSelection::Primary, ClipboardSelection::Clipboard],
             ShortcutMode::Standard | ShortcutMode::Terminal => &[ClipboardSelection::Clipboard],
         };
-        self.selections.publish(text, selections, deadline)
+        self.selections.publish_content(
+            ClipboardContent::Text(job.final_text.clone()),
+            selections,
+            deadline,
+        )
     }
 
     /// Pastes with exactly one injected shortcut. Every failure before that
-    /// shortcut is `NotSent`, so the text can be delivered again safely.
+    /// shortcut is `NotSent`, so the content can be delivered again safely.
     fn paste(&mut self, job: &RecordingJob) -> DeliveryDisposition {
         let deadline = Instant::now() + DELIVERY_TIMEOUT;
-        let mut delivery = PasteDelivery::new(self.shortcut_mode);
+        // Shift+Insert does not reliably populate clipboardData.files in
+        // Electron/Chromium on Linux, so audio file paste uses Ctrl+V unless
+        // the user explicitly configured Terminal (Ctrl+Shift+V).
+        let shortcut_mode = if job.is_audio_only() {
+            match self.shortcut_mode {
+                ShortcutMode::Auto | ShortcutMode::Standard => ShortcutMode::Standard,
+                ShortcutMode::Terminal => ShortcutMode::Terminal,
+            }
+        } else {
+            self.shortcut_mode
+        };
+        let mut delivery = PasteDelivery::new(shortcut_mode);
         let mut copied_this_attempt = false;
         // Time per stage, logged with the submitted paste.
         let (mut focus_time, mut clipboard_time) = (Duration::ZERO, Duration::ZERO);
@@ -628,13 +657,18 @@ impl SystemDeliverer {
                 }
                 DeliveryAction::PublishClipboard => {
                     let started = Instant::now();
-                    let published = self.publish_delivery_text(&job.final_text, deadline);
+                    let published = self.publish_delivery(job, deadline);
                     clipboard_time += started.elapsed();
                     if let Err(error) = published {
+                        let kind = if job.is_audio_only() {
+                            "audio file"
+                        } else {
+                            "text"
+                        };
                         return DeliveryDisposition::NotSent {
                             copied_to_clipboard: false,
                             reason: format!(
-                                "could not copy the text, so nothing was pasted: {error}"
+                                "could not copy the {kind}, so nothing was pasted: {error}"
                             ),
                         };
                     }
@@ -650,10 +684,10 @@ impl SystemDeliverer {
                     let inject_ms = started.elapsed().as_millis() as u64;
                     match injected {
                         Ok(key_pressed) => {
-                            // Clipboard managers fetch the text as soon as it
+                            // Clipboard managers fetch content as soon as it
                             // is published; only a request after the key
                             // press comes from the paste.
-                            let requested = self.selections.text_requested_since(
+                            let requested = self.selections.content_requested_since(
                                 key_pressed,
                                 key_pressed + PASTE_REQUEST_WINDOW,
                             );
@@ -674,7 +708,7 @@ impl SystemDeliverer {
                                     job_id = %job.id,
                                     request_ms =
                                         requested.duration_since(key_pressed).as_millis() as u64,
-                                    "target requested the text"
+                                    "target requested the clipboard content"
                                 );
                             }
                             delivery.advance(DeliveryObservation::PasteSent {
@@ -729,8 +763,8 @@ impl SystemDeliverer {
 impl DaemonDeliverer for SystemDeliverer {
     fn copy_text(&mut self, text: &str) -> Result<(), ExternalError> {
         self.selections
-            .publish(
-                text,
+            .publish_content(
+                ClipboardContent::Text(text.to_owned()),
                 &[ClipboardSelection::Clipboard],
                 Instant::now() + DELIVERY_TIMEOUT,
             )
@@ -765,17 +799,37 @@ impl Deliverer for SystemDeliverer {
     ) -> Result<DeliveryDisposition, ExternalError> {
         Ok(match method {
             DeliveryMethod::Paste => self.paste(job),
-            DeliveryMethod::CopyOnly => match self.copy_text(&job.final_text) {
-                Ok(()) => DeliveryDisposition::Submitted {
-                    copied_to_clipboard: true,
-                    paste_triggered: false,
-                    consumed: false,
-                },
-                Err(error) => DeliveryDisposition::NotSent {
-                    copied_to_clipboard: false,
-                    reason: format!("could not copy the text: {error}"),
-                },
-            },
+            DeliveryMethod::CopyOnly => {
+                let copied = if job.is_audio_only() {
+                    self.selections
+                        .publish_content(
+                            ClipboardContent::File(job.audio_path.clone()),
+                            &[ClipboardSelection::Clipboard],
+                            Instant::now() + DELIVERY_TIMEOUT,
+                        )
+                        .map_err(|error| ExternalError::new(error.to_string()))
+                } else {
+                    self.copy_text(&job.final_text)
+                };
+                match copied {
+                    Ok(()) => DeliveryDisposition::Submitted {
+                        copied_to_clipboard: true,
+                        paste_triggered: false,
+                        consumed: false,
+                    },
+                    Err(error) => {
+                        let kind = if job.is_audio_only() {
+                            "audio file"
+                        } else {
+                            "text"
+                        };
+                        DeliveryDisposition::NotSent {
+                            copied_to_clipboard: false,
+                            reason: format!("could not copy the {kind}: {error}"),
+                        }
+                    }
+                }
+            }
         })
     }
 }
@@ -860,23 +914,23 @@ mod tests {
         published: Arc<Mutex<Vec<Publication>>>,
     }
 
-    type Publication = (String, Vec<ClipboardSelection>);
+    type Publication = (ClipboardContent, Vec<ClipboardSelection>);
 
     impl Selections for FakeSelections {
-        fn publish(
+        fn publish_content(
             &mut self,
-            text: &str,
+            content: ClipboardContent,
             selections: &[ClipboardSelection],
             _deadline: Instant,
         ) -> Result<(), ClipboardError> {
             self.published
                 .lock()
                 .unwrap()
-                .push((text.to_owned(), selections.to_vec()));
+                .push((content, selections.to_vec()));
             Ok(())
         }
 
-        fn text_requested_since(&self, since: Instant, _until: Instant) -> Option<Instant> {
+        fn content_requested_since(&self, since: Instant, _until: Instant) -> Option<Instant> {
             Some(since)
         }
     }
@@ -942,7 +996,10 @@ mod tests {
         );
         assert_eq!(
             *selections.published.lock().unwrap(),
-            [(job.final_text.clone(), vec![ClipboardSelection::Clipboard])]
+            [(
+                ClipboardContent::Text(job.final_text.clone()),
+                vec![ClipboardSelection::Clipboard]
+            )]
         );
         assert_eq!(
             injected_key_events(&mut reader, 4),
@@ -1000,7 +1057,7 @@ mod tests {
         assert_eq!(
             *selections.published.lock().unwrap(),
             [(
-                job.final_text.clone(),
+                ClipboardContent::Text(job.final_text.clone()),
                 vec![ClipboardSelection::Primary, ClipboardSelection::Clipboard]
             )]
         );
@@ -1239,5 +1296,152 @@ mod tests {
             audio_ducking_enabled: false,
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn audio_only_recording_never_spawns_ffmpeg_encoder() {
+        let directory = tempdir().unwrap();
+        let ffmpeg_invoked = directory.path().join("ffmpeg-was-invoked");
+        let ffmpeg = crate::opus_encoder::fake_ffmpeg(
+            directory.path(),
+            &format!(
+                "printf invoked > \"{}\"; exec cat",
+                ffmpeg_invoked.display()
+            ),
+        );
+        let recorder = fake_pw_record(
+            directory.path(),
+            "while :; do printf '0123456789abcdef' >> \"$output\"; sleep 0.01; done",
+        );
+        let (mut controller, _events) = SystemRecordingController::for_programs(
+            &quiet_settings(),
+            directory.path(),
+            &recorder,
+            ffmpeg,
+        );
+        controller.stop_tail = Duration::ZERO;
+        let mut job = starting_job(directory.path());
+        job.options = Some(agentdictate_core::DictationOptions::from_settings(
+            &Settings {
+                dictation_mode: agentdictate_core::DictationMode::Audio,
+                ..Settings::default()
+            },
+        ));
+
+        controller.start(&job).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        let capture = controller.finish(&job, CaptureEnd::Transcribe).unwrap();
+
+        assert!(capture.encoding.is_none());
+        assert!(
+            !ffmpeg_invoked.exists(),
+            "audio-only recording must never spawn ffmpeg"
+        );
+    }
+
+    #[test]
+    fn audio_only_copy_only_publishes_wav_file_on_clipboard_selection_only() {
+        let directory = tempdir().unwrap();
+        let selections = FakeSelections::default();
+        let mut deliverer = SystemDeliverer {
+            selections: Box::new(selections.clone()),
+            focus: |_| {
+                Ok(X11FocusObservation {
+                    window_id: 42,
+                    window_class: "electron Electron".to_owned(),
+                    focused: true,
+                })
+            },
+            injector: PasteInjector::new(),
+            shortcut_mode: ShortcutMode::Auto,
+            wayland_session: false,
+        };
+        let mut job = ready_job(directory.path(), "");
+        job.options = Some(agentdictate_core::DictationOptions::from_settings(
+            &Settings {
+                dictation_mode: agentdictate_core::DictationMode::Audio,
+                ..Settings::default()
+            },
+        ));
+
+        let disposition = deliverer.deliver(&job, DeliveryMethod::CopyOnly).unwrap();
+
+        assert_eq!(
+            disposition,
+            DeliveryDisposition::Submitted {
+                copied_to_clipboard: true,
+                paste_triggered: false,
+                consumed: false,
+            }
+        );
+        assert_eq!(
+            *selections.published.lock().unwrap(),
+            [(
+                ClipboardContent::File(job.audio_path),
+                vec![ClipboardSelection::Clipboard]
+            )]
+        );
+    }
+
+    #[test]
+    fn audio_only_paste_in_auto_mode_publishes_file_on_clipboard_and_sends_ctrl_v() {
+        if !std::path::Path::new("/dev/uinput").exists() {
+            skip("audio_only_paste_in_auto_mode_publishes_file_on_clipboard_and_sends_ctrl_v");
+            return;
+        }
+        let mut injector = PasteInjector::new();
+        let Some(mut reader) = grab_injection_device(&mut injector) else {
+            skip("audio_only_paste_in_auto_mode_publishes_file_on_clipboard_and_sends_ctrl_v");
+            return;
+        };
+        let directory = tempdir().unwrap();
+        let selections = FakeSelections::default();
+        let mut deliverer = SystemDeliverer {
+            selections: Box::new(selections.clone()),
+            focus: |_| {
+                Ok(X11FocusObservation {
+                    window_id: 99,
+                    window_class: "chromium Chromium".to_owned(),
+                    focused: true,
+                })
+            },
+            injector,
+            shortcut_mode: ShortcutMode::Auto,
+            wayland_session: false,
+        };
+        let mut job = ready_job(directory.path(), "");
+        job.options = Some(agentdictate_core::DictationOptions::from_settings(
+            &Settings {
+                dictation_mode: agentdictate_core::DictationMode::Audio,
+                ..Settings::default()
+            },
+        ));
+
+        let disposition = deliverer.deliver(&job, DeliveryMethod::Paste).unwrap();
+
+        assert_eq!(
+            disposition,
+            DeliveryDisposition::Submitted {
+                copied_to_clipboard: true,
+                paste_triggered: true,
+                consumed: true,
+            }
+        );
+        assert_eq!(
+            *selections.published.lock().unwrap(),
+            [(
+                ClipboardContent::File(job.audio_path),
+                vec![ClipboardSelection::Clipboard]
+            )]
+        );
+        assert_eq!(
+            injected_key_events(&mut reader, 4),
+            vec![
+                (EvdevKeyCode::KEY_LEFTCTRL, 1),
+                (EvdevKeyCode::KEY_V, 1),
+                (EvdevKeyCode::KEY_V, 0),
+                (EvdevKeyCode::KEY_LEFTCTRL, 0),
+            ],
+        );
     }
 }

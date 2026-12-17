@@ -554,7 +554,7 @@ fn failure_after_transcription_keeps_the_raw_transcript_in_recovery_and_the_next
         )
         .unwrap();
 
-    let ticket = daemon.stop_recording().unwrap();
+    let ticket = super::support::stop_ticket(&mut daemon);
     let error = daemon.complete_transcription(ticket.run()).unwrap_err();
 
     assert!(error.to_string().contains("ready checkpoint unavailable"));
@@ -1012,7 +1012,7 @@ fn stop_checkpoints_transcribing_and_returns_before_any_transcription() {
     let mut daemon = daemon_with(&paths, Settings::default(), transcriber);
     let started = daemon.start_recording().unwrap();
 
-    let ticket = daemon.stop_recording().unwrap();
+    let ticket = super::support::stop_ticket(&mut daemon);
 
     let observer = Runtime::open_observer(&paths.database_file).unwrap();
     assert_eq!(
@@ -1039,7 +1039,7 @@ fn cancel_during_processing_keeps_the_transcript_for_recovery_and_never_pastes()
     let paths = app_paths(directory.path());
     let mut daemon = daemon_with(&paths, Settings::default(), FixedTranscriber);
     let started = daemon.start_recording().unwrap();
-    let ticket = daemon.stop_recording().unwrap();
+    let ticket = super::support::stop_ticket(&mut daemon);
 
     assert_eq!(daemon.cancel_processing().unwrap(), started.id);
     assert_eq!(daemon.phase(), WorkflowPhase::Ready);
@@ -1064,7 +1064,7 @@ fn late_result_of_a_cancelled_job_does_not_disturb_the_next_recording() {
     let paths = app_paths(directory.path());
     let mut daemon = daemon_with(&paths, Settings::default(), FixedTranscriber);
     daemon.start_recording().unwrap();
-    let cancelled = daemon.stop_recording().unwrap();
+    let cancelled = super::support::stop_ticket(&mut daemon);
     daemon.cancel_processing().unwrap();
     let next = daemon.start_recording().unwrap();
 
@@ -1083,7 +1083,7 @@ fn start_during_processing_is_rejected_as_busy_without_a_new_job() {
     let paths = app_paths(directory.path());
     let mut daemon = daemon_with(&paths, Settings::default(), FixedTranscriber);
     daemon.start_recording().unwrap();
-    let ticket = daemon.stop_recording().unwrap();
+    let ticket = super::support::stop_ticket(&mut daemon);
 
     let error = daemon.start_recording().unwrap_err();
 
@@ -1110,7 +1110,7 @@ fn settings_saved_during_processing_do_not_change_the_in_flight_job() {
     transcriber.update_settings(&recorded_with);
     let mut daemon = daemon_with(&paths, recorded_with, transcriber);
     daemon.start_recording().unwrap();
-    let ticket = daemon.stop_recording().unwrap();
+    let ticket = super::support::stop_ticket(&mut daemon);
     let saved_meanwhile = Settings {
         openai_api_key: "second".into(),
         vocabulary: parse_vocabulary("Versailles = versel").unwrap(),
@@ -1135,7 +1135,7 @@ fn late_result_for_a_job_that_left_transcribing_is_dropped() {
     let paths = app_paths(directory.path());
     let mut daemon = daemon_with(&paths, Settings::default(), FixedTranscriber);
     let started = daemon.start_recording().unwrap();
-    let ticket = daemon.stop_recording().unwrap();
+    let ticket = super::support::stop_ticket(&mut daemon);
     let connection = rusqlite::Connection::open(&paths.database_file).unwrap();
     // As a restart's reconciliation would.
     connection
@@ -1162,7 +1162,7 @@ fn result_after_the_stale_paste_limit_is_copied_not_pasted() {
     let paths = app_paths(directory.path());
     let mut daemon = daemon_with(&paths, Settings::default(), FixedTranscriber);
     daemon.start_recording().unwrap();
-    let ticket = daemon.stop_recording().unwrap();
+    let ticket = super::support::stop_ticket(&mut daemon);
     let late = TranscriptionCompletion {
         finished_at: Instant::now() + Duration::from_secs(9),
         ..ticket.run()
@@ -1359,7 +1359,7 @@ fn retrying_a_job_with_a_stored_transcript_never_transcribes_again() {
              BEGIN SELECT RAISE(FAIL, 'ready checkpoint unavailable'); END;",
         )
         .unwrap();
-    let ticket = daemon.stop_recording().unwrap();
+    let ticket = super::support::stop_ticket(&mut daemon);
     let job_id = ticket.job_id();
     assert!(daemon.complete_transcription(ticket.run()).is_err());
     connection
@@ -1379,7 +1379,7 @@ fn panicking_transcription_fails_the_job_and_frees_the_daemon() {
     let paths = app_paths(directory.path());
     let mut daemon = daemon_with(&paths, Settings::default(), FixedTranscriber);
     daemon.start_recording().unwrap();
-    let ticket = daemon.stop_recording().unwrap();
+    let ticket = super::support::stop_ticket(&mut daemon);
     let job_id = ticket.job_id();
     drop(ticket);
 
@@ -1404,7 +1404,7 @@ fn deleting_another_recovery_during_processing_keeps_the_processing_job() {
     let older = daemon.start_recording().unwrap();
     exit_recorder(&mut daemon, older.id);
     let processing = daemon.start_recording().unwrap();
-    let ticket = daemon.stop_recording().unwrap();
+    let ticket = super::support::stop_ticket(&mut daemon);
 
     daemon.delete_recovery(older.id).unwrap();
 
@@ -1435,10 +1435,13 @@ fn max_duration_event_stops_only_the_matching_recording() {
         WorkflowPhase::Recording { job_id: current.id }
     );
 
-    let ticket = daemon
+    let agentdictate_app::StopOutcome::Transcribe(ticket) = daemon
         .recorder_event(RecorderEvent::MaxDurationReached { job_id: current.id })
         .unwrap()
-        .expect("the matching recording stops");
+        .expect("the matching recording stops")
+    else {
+        panic!("expected transcription ticket for text mode");
+    };
     let delivered = daemon.complete_transcription(ticket.run()).unwrap();
     assert_eq!(delivered.id, current.id);
     assert_eq!(delivered.stage, JobStage::Delivered);
@@ -1508,6 +1511,120 @@ fn starting_a_recording_warms_the_transcription_connection() {
     let _job = daemon.start_recording().unwrap();
 
     assert_eq!(warmups.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn audio_mode_delivers_immediately_without_transcribing_warming_or_deleting_wav() {
+    #[derive(Clone, Default)]
+    struct ForbiddenTranscriber {
+        warmups: Arc<AtomicUsize>,
+        transcriptions: Arc<AtomicUsize>,
+    }
+
+    impl Transcriber for ForbiddenTranscriber {
+        fn transcribe(
+            &mut self,
+            _job: &RecordingJob,
+            _encoding: Option<FinishingEncode>,
+        ) -> Result<Transcript, ExternalError> {
+            self.transcriptions.fetch_add(1, Ordering::SeqCst);
+            panic!("audio mode must never call transcribe")
+        }
+
+        fn prepare_connection(&self) {
+            self.warmups.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let directory = tempdir().unwrap();
+    let paths = app_paths(directory.path());
+    let transcriber = ForbiddenTranscriber::default();
+    let warmups = Arc::clone(&transcriber.warmups);
+    let transcriptions = Arc::clone(&transcriber.transcriptions);
+    let settings = Settings {
+        openai_api_key: String::new(),
+        dictation_mode: agentdictate_core::DictationMode::Audio,
+        preserve_temp_audio: false,
+        ..Settings::default()
+    };
+    let mut daemon = daemon_with(&paths, settings, transcriber);
+
+    let started = daemon.start_recording().unwrap();
+    assert!(started.is_audio_only());
+    assert_eq!(
+        started.transcription_model,
+        agentdictate_core::AUDIO_ONLY_MODEL
+    );
+    assert!(
+        started
+            .audio_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(agentdictate_runtime::AUDIO_RECORDING_PREFIX),
+        "audio mode recording uses audio- prefix: {}",
+        started.audio_path.display()
+    );
+    assert_eq!(warmups.load(Ordering::SeqCst), 0);
+
+    let agentdictate_app::StopOutcome::Delivered(delivered) = daemon.stop_recording().unwrap()
+    else {
+        panic!("audio mode stop_recording must deliver immediately without a transcription ticket");
+    };
+    assert_eq!(delivered.id, started.id);
+    assert_eq!(delivered.stage, JobStage::Delivered);
+    assert!(
+        delivered.audio_path.is_file(),
+        "audio WAV stays on disk for paste targets"
+    );
+    assert_eq!(transcriptions.load(Ordering::SeqCst), 0);
+    assert_eq!(daemon.deliverer().methods, [DeliveryMethod::Paste]);
+    assert_eq!(daemon.phase(), WorkflowPhase::Ready);
+
+    // Usage records the duration at $0.00 cost, and History has no empty text row.
+    let observer = Runtime::open_observer(&paths.database_file).unwrap();
+    assert!(history_rows(&observer).is_empty());
+    let usage = observer.usage().unwrap();
+    assert_eq!(usage.all_time.dictations, 1);
+    assert_eq!(usage.all_time.words, 0);
+    assert_eq!(usage.all_time.estimated_cost, 0.0);
+
+    // paste_last works while the WAV exists, and reports a clear error if removed.
+    daemon.paste_last().unwrap();
+    assert_eq!(
+        daemon.deliverer().methods,
+        [DeliveryMethod::Paste, DeliveryMethod::Paste]
+    );
+    std::fs::remove_file(&delivered.audio_path).unwrap();
+    let error = daemon.paste_last().unwrap_err();
+    assert!(
+        matches!(error, DaemonError::NotPasted { ref reason } if reason.contains("audio file")),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn readiness_in_audio_mode_needs_neither_api_key_nor_ffmpeg() {
+    fn without_tools() -> DesktopReadiness {
+        DesktopReadiness {
+            missing_tools: vec![MissingTool::Ffmpeg, MissingTool::Pactl],
+            ..DesktopReadiness::default()
+        }
+    }
+    let directory = tempdir().unwrap();
+    let paths = app_paths(directory.path());
+    let settings = Settings {
+        openai_api_key: String::new(),
+        dictation_mode: agentdictate_core::DictationMode::Audio,
+        audio_ducking_enabled: false,
+        ..Settings::default()
+    };
+    let mut daemon = daemon_with(&paths, settings, FixedTranscriber);
+    daemon.set_desktop_check(without_tools);
+
+    let readiness = daemon.snapshot().readiness;
+    assert!(readiness.transcription_key);
+    assert!(readiness.desktop.missing_tools.is_empty());
 }
 
 /// The recorder process of `job_id` exits by itself, as the owner reports it.

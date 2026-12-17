@@ -18,9 +18,17 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::{Runtime, RuntimeError};
 
+/// Filename prefix for audio-mode recordings, which stay on disk for 24 hours
+/// so pasted targets and `paste-last` can read the file asynchronously.
+pub const AUDIO_RECORDING_PREFIX: &str = "audio-";
+
 /// Recordings younger than this are never orphans: they may belong to a
 /// dictation that is still being written or cleaned up.
 const ORPHAN_RECORDING_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Audio-mode recordings stay available on disk for 24 hours before orphan
+/// pruning removes them, unless `preserve_temp_audio` keeps them forever.
+const AUDIO_ORPHAN_RECORDING_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 const QUARANTINE_PREFIX: &str = ".agentdictate-delete-";
 const QUARANTINE_SUFFIX: &str = ".pending";
@@ -98,7 +106,12 @@ impl Runtime {
     ) -> Result<FinishedJobCleanup, RuntimeError> {
         let mut cleanup = FinishedJobCleanup::default();
         for (id, stage, audio_path) in self.finished_jobs()? {
-            if stage == FinishedStage::Deleted || !settings.preserve_temp_audio {
+            let remove_audio = match stage {
+                FinishedStage::Deleted => true,
+                FinishedStage::Delivered if is_audio_recording_file(&audio_path) => false,
+                FinishedStage::Delivered | FinishedStage::NoSpeech => !settings.preserve_temp_audio,
+            };
+            if remove_audio {
                 match remove_if_present(&audio_path) {
                     Ok(true) => cleanup.removed_recordings += 1,
                     Ok(false) => {}
@@ -190,15 +203,22 @@ impl Runtime {
                 .filter_map(|path| Path::new(&path).file_name().map(OsStr::to_owned))
                 .collect::<HashSet<OsString>>()
         };
-        let Some(cutoff) = SystemTime::now().checked_sub(ORPHAN_RECORDING_AGE) else {
-            return Ok(());
-        };
+        let now = SystemTime::now();
+        let regular_cutoff = now.checked_sub(ORPHAN_RECORDING_AGE);
+        let audio_cutoff = now.checked_sub(AUDIO_ORPHAN_RECORDING_AGE);
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
             if path.extension() != Some(OsStr::new("wav")) || owned.contains(&entry.file_name()) {
                 continue;
             }
+            let Some(cutoff) = (if is_audio_recording_file(&path) {
+                audio_cutoff
+            } else {
+                regular_cutoff
+            }) else {
+                continue;
+            };
             let old_file = entry.metadata().is_ok_and(|metadata| {
                 metadata.is_file() && metadata.modified().is_ok_and(|modified| modified < cutoff)
             });
@@ -220,6 +240,12 @@ enum FinishedStage {
     Delivered,
     NoSpeech,
     Deleted,
+}
+
+fn is_audio_recording_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.starts_with(AUDIO_RECORDING_PREFIX))
 }
 
 /// Where a recovery delete parks a job's audio until the delete commits.

@@ -42,17 +42,21 @@ impl RoutePageModel {
     fn from_shell(shell: &SettingsShell, cx: &Context<SettingsShell>) -> Self {
         let workspace = &shell.model.workspace;
         match shell.model.active_route {
-            Route::Home => Self::Home(HomePageModel {
-                status: HomeStatus::new(
-                    &workspace.readiness,
-                    shell.settings.shown().hotkey.label(),
-                ),
-                usage: workspace.usage.clone(),
-                history: workspace.history.clone(),
-                recent_transcripts: workspace.recent_transcripts.clone(),
-                recent_expanded: shell.routes.overview_recent_expanded,
-                copied_transcript: shell.copied_transcript(),
-            }),
+            Route::Home => {
+                let shown = shell.settings.shown();
+                Self::Home(HomePageModel {
+                    status: HomeStatus::new(
+                        &workspace.readiness,
+                        shown.hotkey.label(),
+                        shown.dictation_mode,
+                    ),
+                    usage: workspace.usage.clone(),
+                    history: workspace.history.clone(),
+                    recent_transcripts: workspace.recent_transcripts.clone(),
+                    recent_expanded: shell.routes.overview_recent_expanded,
+                    copied_transcript: shell.copied_transcript(),
+                })
+            }
             Route::History => Self::History(HistoryPageModel {
                 history: workspace.history.clone(),
                 search_input: shell.routes.history_search_input.clone(),

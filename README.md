@@ -21,8 +21,9 @@ focused window. If anything goes wrong, the recording is kept so you can try aga
 - Linux with a Wayland or X11 desktop session; Wayland needs XWayland. Tested on
   GNOME with Ubuntu 24.04.
 - PipeWire and a systemd user session, which current Ubuntu and Debian have.
-- An [OpenAI Platform](https://platform.openai.com/) API key. You pay OpenAI per
-  minute of audio.
+- An [OpenAI Platform](https://platform.openai.com/) API key for speech-to-text
+  modes (you pay OpenAI per minute of audio). Not required when using **Paste
+  audio** mode.
 
 The [install guide](docs/INSTALL.md#requirements) lists the packages to install.
 
@@ -80,8 +81,12 @@ in the tray menu.
 - **Spoken symbols.** Say "dash dash parallel", "package dot json" or "hello at
   leadlord dot ai" to get `--parallel`, `package.json` or `hello@leadlord.ai`. See
   [spoken symbols](docs/dictation-output.md#spoken-symbols).
-- **Exact text.** **Start literal dictation** in the tray skips vocabulary,
-  spoken symbols, number formatting and context for one recording.
+- **Output mode.** Switch between **Dictate** (transcribe and format), **Literal**
+  (exact transcription without vocabulary or symbol fixes), and **Paste audio**
+  (record and paste the `.wav` file directly into browsers, Electron, or chat apps
+  with no transcription or API calls) under **Settings**, **Output mode**. You can
+  also trigger one-off recordings from the tray (**Start literal dictation**,
+  **Record & paste audio**) or CLI (`agentdictate start --mode dictate|literal|audio`).
 - **Paste it again.** **Paste last dictation** in the tray pastes your last
   dictation into the app you're in. To give it a shortcut, add a custom shortcut in
   your desktop's keyboard settings that runs `agentdictate paste-last`.
@@ -92,9 +97,12 @@ in the tray menu.
 
 ## Privacy
 
-- Your audio is sent to OpenAI for each dictation, with your language, context, and
-  vocabulary hints. Otherwise nothing is sent, unless you ask to transcribe a saved
-  recording again.
+- In **Dictate** and **Literal** modes, your audio is sent to OpenAI for each
+  dictation, with your language, context, and vocabulary hints. In **Paste audio**
+  mode, audio stays on this computer and no API calls are made; pasted `.wav` files
+  are kept for 24 hours so target apps and **Paste last dictation** can read them,
+  then pruned at startup unless **Keep audio recordings** is on. Otherwise nothing
+  is sent, unless you ask to transcribe a saved recording again.
 - Your API key is stored unencrypted in `~/.config/agentdictate/config.json`,
   readable only by you.
 - After a successful paste, AgentDictate keeps the text only in History, for as long

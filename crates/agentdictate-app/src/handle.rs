@@ -37,7 +37,7 @@ use crate::microphone_test::MICROPHONE_TEST_DURATION;
 use crate::process::{Followup, HOTKEY_CAPTURE_TIMEOUT, Reply};
 use crate::{
     AgentProcess, DaemonDeliverer, DaemonError, DaemonStatus, ProcessingTicket,
-    ProductionTranscriber, RecorderEvent, RecordingController, SystemDeliverer,
+    ProductionTranscriber, RecorderEvent, RecordingController, StopOutcome, SystemDeliverer,
     SystemRecordingController, Transcriber, TranscriptionCompletion,
 };
 
@@ -53,6 +53,7 @@ pub enum Trigger {
     Hotkey(HotkeySignal),
     TrayToggle,
     TrayStartLiteral,
+    TrayStartAudio,
     TrayCancel,
 }
 
@@ -125,6 +126,9 @@ pub const fn lifecycle_action(
         }
         (Trigger::TrayStartLiteral, _) if idle => {
             Some(LifecycleAction::Start(Some(DictationMode::Literal)))
+        }
+        (Trigger::TrayStartAudio, _) if idle => {
+            Some(LifecycleAction::Start(Some(DictationMode::Audio)))
         }
         (Trigger::Hotkey(HotkeySignal::Pressed), RecordingMode::Toggle)
         | (Trigger::Hotkey(HotkeySignal::Released), RecordingMode::Hold)
@@ -240,9 +244,16 @@ where
                         None,
                     )
                 }),
-                LifecycleAction::Stop => daemon.stop_recording().map(|ticket| {
-                    let job_id = ticket.job_id();
-                    (TriggerOutcome::Stopped { job_id }, Some(ticket))
+                LifecycleAction::Stop => daemon.stop_recording().map(|outcome| match outcome {
+                    StopOutcome::Transcribe(ticket) => (
+                        TriggerOutcome::Stopped {
+                            job_id: ticket.job_id(),
+                        },
+                        Some(ticket),
+                    ),
+                    StopOutcome::Delivered(job) => {
+                        (TriggerOutcome::Stopped { job_id: job.id }, None)
+                    }
                 }),
                 LifecycleAction::Discard => daemon
                     .discard_recording()
@@ -360,8 +371,8 @@ where
     pub fn recorder_event(&self, event: RecorderEvent) {
         let handled = self.lock().daemon_mut().recorder_event(event);
         match handled {
-            Ok(Some(ticket)) => self.spawn_processing(ticket),
-            Ok(None) => {}
+            Ok(Some(StopOutcome::Transcribe(ticket))) => self.spawn_processing(ticket),
+            Ok(Some(StopOutcome::Delivered(_)) | None) => {}
             Err(error) => tracing::error!(?event, %error, "could not act on the recorder event"),
         }
     }

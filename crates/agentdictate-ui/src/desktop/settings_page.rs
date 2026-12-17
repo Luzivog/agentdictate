@@ -68,7 +68,7 @@ impl SettingsPageModel {
     }
 }
 
-/// The Settings screen: six everyday settings, then the rest behind
+/// The Settings screen: seven everyday settings, then the rest behind
 /// "Show advanced settings". Every change saves as it is made.
 pub(super) fn surface(
     model: SettingsPageModel,
@@ -130,6 +130,16 @@ fn primary_settings(
     v_flex()
         .debug_selector(|| "settings-primary".to_owned())
         .w_full()
+        .child(setting_row(
+            "settings-output-mode",
+            "Output mode",
+            "What happens when you stop recording.",
+            with_note(
+                output_mode_choice(settings.dictation_mode, cx),
+                model.note(SettingRow::OutputMode, theme),
+            ),
+            theme,
+        ))
         .child(setting_row(
             "settings-api-key",
             "OpenAI API key",
@@ -261,28 +271,6 @@ fn advanced_settings(
             theme,
         ))
         .child(setting_row(
-            "settings-exact-mode",
-            "Exact mode",
-            "Type exactly what I say, with no spelling fixes from Words or About your work.",
-            with_note(
-                switch(
-                    "toggle-exact-mode",
-                    settings.dictation_mode == DictationMode::Literal,
-                    SettingRow::ExactMode,
-                    |exact| {
-                        SettingChange::DictationMode(if exact {
-                            DictationMode::Literal
-                        } else {
-                            DictationMode::Dictate
-                        })
-                    },
-                    cx,
-                ),
-                model.note(SettingRow::ExactMode, theme),
-            ),
-            theme,
-        ))
-        .child(setting_row(
             "settings-paste-method",
             "Paste method",
             "The keys AgentDictate presses to paste into the app you are using.",
@@ -407,6 +395,37 @@ fn switch(
                 shell.change_setting(row, change(*on), window, cx);
             },
         )))
+}
+
+fn output_mode_choice(mode: DictationMode, cx: &mut Context<SettingsShell>) -> gpui::Div {
+    let option = |selector: &'static str, label: &'static str, option: DictationMode| {
+        Radio::new(selector)
+            .debug_selector(move || selector.to_owned())
+            .label(label)
+            .checked(mode == option)
+            .on_click(cx.listener(move |shell, _: &bool, window, cx| {
+                let change = SettingChange::DictationMode(option);
+                shell.change_setting(SettingRow::OutputMode, change, window, cx);
+            }))
+    };
+    v_flex()
+        .gap_1()
+        .text_sm()
+        .child(option(
+            "settings-output-mode-dictate",
+            "Dictate (transcribe & format)",
+            DictationMode::Dictate,
+        ))
+        .child(option(
+            "settings-output-mode-literal",
+            "Literal (exact transcription)",
+            DictationMode::Literal,
+        ))
+        .child(option(
+            "settings-output-mode-audio",
+            "Paste audio (record & paste WAV file, no transcription)",
+            DictationMode::Audio,
+        ))
 }
 
 fn recording_mode_choice(mode: RecordingMode, cx: &mut Context<SettingsShell>) -> gpui::Div {

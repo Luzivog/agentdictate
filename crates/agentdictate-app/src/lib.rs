@@ -25,7 +25,7 @@ mod workspace;
 
 pub use daemon::{
     CaptureEnd, CapturedRecording, Daemon, DaemonDeliverer, DaemonError, DaemonStatus,
-    RecorderEvent, RecordingController,
+    RecorderEvent, RecordingController, StopOutcome,
 };
 pub use diagnostics::init_file_logging;
 pub use handle::{DaemonHandle, LifecycleAction, Trigger, TriggerOutcome, lifecycle_action};

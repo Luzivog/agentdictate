@@ -26,6 +26,7 @@ fn lifecycle_action_covers_every_trigger_and_phase() {
     let released = Trigger::Hotkey(HotkeySignal::Released);
     let escape = Trigger::Hotkey(HotkeySignal::Cancelled);
     let literal = Start(Some(DictationMode::Literal));
+    let audio = Start(Some(DictationMode::Audio));
     let cases = [
         // (trigger, mode, [ready, attention, recording, stopping, transcribing])
         (
@@ -50,6 +51,11 @@ fn lifecycle_action_covers_every_trigger_and_phase() {
             Trigger::TrayStartLiteral,
             Toggle,
             [Some(literal), Some(literal), None, None, None],
+        ),
+        (
+            Trigger::TrayStartAudio,
+            Toggle,
+            [Some(audio), Some(audio), None, None, None],
         ),
         (
             Trigger::TrayCancel,

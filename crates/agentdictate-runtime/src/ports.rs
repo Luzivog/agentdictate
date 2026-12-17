@@ -148,6 +148,17 @@ pub struct RecordingJob {
     pub failure: Option<FailureKind>,
 }
 
+impl RecordingJob {
+    /// Whether this job delivers its recorded WAV file directly instead of
+    /// transcribing speech to text.
+    #[must_use]
+    pub fn is_audio_only(&self) -> bool {
+        self.options
+            .as_ref()
+            .is_some_and(|options| options.mode.is_audio())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordingRequest {
     /// Chosen by the caller, so it can show the job as starting while the

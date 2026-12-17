@@ -1520,21 +1520,56 @@ fn keeping_transcripts_for_less_time_asks_before_it_deletes(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn advanced_settings_stay_folded_away_until_asked_for(cx: &mut TestAppContext) {
+fn output_mode_switches_between_dictate_literal_and_paste_audio_in_one_click(
+    cx: &mut TestAppContext,
+) {
     let daemon = FakeDaemon::new(Settings::default());
     let mut harness = Harness::open_connected(cx, &daemon);
-    assert!(harness.has("settings-language"));
-    assert!(harness.has("toggle-start-on-login"));
-    assert!(!harness.has("settings-advanced"));
+    assert!(harness.has("settings-output-mode"));
+    assert_eq!(
+        daemon.snapshot().values.dictation_mode,
+        DictationMode::Dictate
+    );
 
-    harness.click("settings-show-advanced");
-    harness.scroll_to("toggle-exact-mode");
-    harness.click("toggle-exact-mode");
+    harness.click("settings-output-mode-audio");
+    assert_eq!(
+        daemon.snapshot().values.dictation_mode,
+        DictationMode::Audio
+    );
+    assert_eq!(
+        harness.shown_settings().dictation_mode,
+        DictationMode::Audio
+    );
 
+    harness.click("settings-output-mode-literal");
     assert_eq!(
         daemon.snapshot().values.dictation_mode,
         DictationMode::Literal
     );
+
+    harness.click("settings-output-mode-dictate");
+    assert_eq!(
+        daemon.snapshot().values.dictation_mode,
+        DictationMode::Dictate
+    );
+}
+
+#[gpui::test]
+fn advanced_settings_stay_folded_away_until_asked_for(cx: &mut TestAppContext) {
+    let daemon = FakeDaemon::new(Settings::default());
+    let mut harness = Harness::open_connected(cx, &daemon);
+    assert!(harness.has("settings-output-mode"));
+    assert!(harness.has("settings-language"));
+    assert!(harness.has("toggle-start-on-login"));
+    assert!(!harness.has("settings-advanced"));
+
+    harness.scroll_to("settings-show-advanced");
+    harness.click("settings-show-advanced");
+    assert!(!harness.has("toggle-exact-mode"));
+    harness.scroll_to("toggle-keep-audio");
+    harness.click("toggle-keep-audio");
+
+    assert!(daemon.snapshot().values.preserve_temp_audio);
     harness.scroll_to("settings-show-advanced");
     harness.click("settings-show-advanced");
     assert!(!harness.has("settings-advanced"));
@@ -1832,13 +1867,16 @@ fn the_window_opens_on_setup_until_dictation_can_work(cx: &mut TestAppContext) {
         history_set_aside: None,
     };
     assert_eq!(
-        ShellViewModel::from_app_snapshot(snapshot(ready())).active_route,
+        ShellViewModel::from_app_snapshot(snapshot(ready()), DictationMode::Dictate).active_route,
         Route::Home
     );
-    let keyless = ShellViewModel::from_app_snapshot(snapshot(Readiness {
-        transcription_key: false,
-        ..ready()
-    }));
+    let keyless = ShellViewModel::from_app_snapshot(
+        snapshot(Readiness {
+            transcription_key: false,
+            ..ready()
+        }),
+        DictationMode::Dictate,
+    );
     let daemon = FakeDaemon::new(Settings::default());
     let mut harness = Harness::open_connected_with(cx, keyless, &daemon);
     assert!(harness.has("setup-page"));

@@ -45,6 +45,38 @@ fn completed_dictation_returns_the_workflow_to_ready() {
 }
 
 #[test]
+fn audio_only_dictation_skips_transcription_straight_to_delivery() {
+    let mut workflow = Workflow::new();
+    let job_id = JobId::new();
+
+    workflow
+        .apply(WorkflowSignal::StartRequested { job_id })
+        .unwrap();
+    workflow
+        .apply(WorkflowSignal::FirstAudioFrameWritten { job_id })
+        .unwrap();
+    workflow.apply(WorkflowSignal::StopRequested).unwrap();
+    let ready = workflow
+        .apply(WorkflowSignal::AudioReady { job_id })
+        .unwrap();
+    assert_eq!(
+        ready.phase,
+        WorkflowPhase::Processing {
+            job_id,
+            stage: agentdictate_core::ProcessingStage::ReadyToDeliver,
+        }
+    );
+    workflow
+        .apply(WorkflowSignal::DeliveryStarted { job_id })
+        .unwrap();
+    let completed = workflow
+        .apply(WorkflowSignal::DeliverySubmitted { job_id })
+        .unwrap();
+
+    assert_eq!(completed.phase, WorkflowPhase::Ready);
+}
+
+#[test]
 fn an_interrupted_recording_becomes_explicitly_recoverable() {
     let mut workflow = Workflow::new();
     let job_id = JobId::new();

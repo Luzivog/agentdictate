@@ -109,6 +109,9 @@ fn wire_samples() -> WireSamples {
         ClientCommandKind::StartRecording {
             mode: Some(DictationMode::Literal),
         },
+        ClientCommandKind::StartRecording {
+            mode: Some(DictationMode::Audio),
+        },
         ClientCommandKind::StopRecording,
         ClientCommandKind::Cancel,
         ClientCommandKind::RetryTranscription { job_id },
@@ -136,6 +139,7 @@ fn wire_samples() -> WireSamples {
             SettingChange::StartOnLogin(false),
             SettingChange::TranscriptionPrompt("Rust and GPUI".into()),
             SettingChange::DictationMode(DictationMode::Literal),
+            SettingChange::DictationMode(DictationMode::Audio),
             SettingChange::PasteShortcut(PasteShortcut::Terminal),
             SettingChange::MaxRecordingSeconds(600),
             SettingChange::AudioDuckingVolumePercent(20),
@@ -226,8 +230,12 @@ fn wire_samples() -> WireSamples {
 /// `wire_samples` has a sample of it.
 fn sampled_command(command: &ClientCommandKind) {
     match command {
+        ClientCommandKind::StartRecording { mode } => {
+            if let Some(mode) = mode {
+                sampled_dictation_mode(mode);
+            }
+        }
         ClientCommandKind::GetSnapshot
-        | ClientCommandKind::StartRecording { .. }
         | ClientCommandKind::StopRecording
         | ClientCommandKind::Cancel
         | ClientCommandKind::RetryTranscription { .. }
@@ -251,13 +259,21 @@ fn sampled_command(command: &ClientCommandKind) {
             | SettingChange::KeepTranscripts(_)
             | SettingChange::StartOnLogin(_)
             | SettingChange::TranscriptionPrompt(_)
-            | SettingChange::DictationMode(_)
             | SettingChange::PasteShortcut(_)
             | SettingChange::MaxRecordingSeconds(_)
             | SettingChange::AudioDuckingVolumePercent(_)
             | SettingChange::PreserveTempAudio(_)
             | SettingChange::Vocabulary(_) => {}
+            SettingChange::DictationMode(mode) => sampled_dictation_mode(mode),
         },
+    }
+}
+
+/// Fails to compile when `DictationMode` gains a variant, until
+/// `wire_samples` has a sample of it.
+fn sampled_dictation_mode(mode: &DictationMode) {
+    match mode {
+        DictationMode::Dictate | DictationMode::Literal | DictationMode::Audio => {}
     }
 }
 

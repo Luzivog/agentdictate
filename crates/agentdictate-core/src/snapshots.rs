@@ -22,6 +22,7 @@ pub struct RecoverySnapshot {
     /// Why the dictation failed, when it did.
     pub failure: Option<FailureKind>,
     pub audio_present: bool,
+    pub audio_only: bool,
     pub delivery_ambiguous: bool,
 }
 

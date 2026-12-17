@@ -32,5 +32,5 @@ pub(crate) use schema::{parse_timestamp, timestamp};
 mod settings_store;
 pub use settings_store::{load_settings, save_settings};
 mod startup_cleanup;
-pub use startup_cleanup::FinishedJobCleanup;
+pub use startup_cleanup::{AUDIO_RECORDING_PREFIX, FinishedJobCleanup};
 mod usage;

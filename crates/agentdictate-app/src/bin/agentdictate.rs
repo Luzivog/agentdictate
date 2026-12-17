@@ -46,7 +46,7 @@ fn main() -> anyhow::Result<()> {
                 ClientCommand::start_recording_in_mode(mode.parse().map_err(anyhow::Error::msg)?)
             }
             _ => anyhow::bail!(
-                "Usage: agentdictate [start [--mode dictate|literal] | stop | cancel | paste-last | setup-access]"
+                "Usage: agentdictate [start [--mode dictate|literal|audio] | stop | cancel | paste-last | setup-access]"
             ),
         };
         let (mut client, _) = IpcClient::connect(&paths.runtime)?;
@@ -143,7 +143,8 @@ fn main() -> anyhow::Result<()> {
     });
     // Opens on Setup while dictation can't work yet, otherwise on Home.
     run_settings_window(SettingsWindow {
-        model: ShellViewModel::from_app_snapshot(snapshot).with_workspace(workspace_model),
+        model: ShellViewModel::from_app_snapshot(snapshot, settings.values.dictation_mode)
+            .with_workspace(workspace_model),
         settings,
         sinks: WindowSinks {
             settings: settings_sink,

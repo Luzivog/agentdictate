@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use agentdictate_app::{
-    CaptureEnd, CapturedRecording, Daemon, FinishingEncode, RecordingController, Transcriber,
+    CaptureEnd, CapturedRecording, Daemon, FinishingEncode, ProcessingTicket, RecordingController,
+    StopOutcome, Transcriber,
 };
 use agentdictate_core::JobStage;
 use agentdictate_runtime::{Deliverer, ExternalError, Recorder, RecordingJob, Runtime, Transcript};
@@ -70,14 +71,31 @@ impl RecordingController for FailingStartRecorder {
     }
 }
 
-/// Stops the recording and runs its transcription to completion, as the
-/// daemon's processing thread would.
+/// Stops a text-mode recording and returns its transcription ticket.
+pub(crate) fn stop_ticket<R, T, D>(daemon: &mut Daemon<R, T, D>) -> ProcessingTicket<T>
+where
+    R: RecordingController,
+    T: Transcriber,
+    D: Deliverer,
+{
+    match daemon.stop_recording().unwrap() {
+        StopOutcome::Transcribe(ticket) => ticket,
+        StopOutcome::Delivered(job) => {
+            panic!("expected transcription ticket, got delivered {job:?}")
+        }
+    }
+}
+
+/// Stops the recording and runs its transcription to completion (or returns
+/// the immediately delivered audio-mode job).
 pub(crate) fn finish<R, T, D>(daemon: &mut Daemon<R, T, D>) -> RecordingJob
 where
     R: RecordingController,
     T: Transcriber,
     D: Deliverer,
 {
-    let ticket = daemon.stop_recording().unwrap();
-    daemon.complete_transcription(ticket.run()).unwrap()
+    match daemon.stop_recording().unwrap() {
+        StopOutcome::Transcribe(ticket) => daemon.complete_transcription(ticket.run()).unwrap(),
+        StopOutcome::Delivered(job) => job,
+    }
 }

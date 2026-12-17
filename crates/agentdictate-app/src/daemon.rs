@@ -49,6 +49,33 @@ pub enum CaptureEnd {
     Now,
 }
 
+/// What stopping a recording produced. Text modes return a transcription
+/// ticket to run away from the daemon lock; audio mode delivers the recorded
+/// WAV file immediately.
+pub enum StopOutcome<T> {
+    Transcribe(ProcessingTicket<T>),
+    Delivered(RecordingJob),
+}
+
+impl<T> std::fmt::Debug for StopOutcome<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transcribe(ticket) => formatter.debug_tuple("Transcribe").field(ticket).finish(),
+            Self::Delivered(job) => formatter.debug_tuple("Delivered").field(job).finish(),
+        }
+    }
+}
+
+impl<T: Transcriber> StopOutcome<T> {
+    #[must_use]
+    pub const fn job_id(&self) -> JobId {
+        match self {
+            Self::Transcribe(ticket) => ticket.job_id(),
+            Self::Delivered(job) => job.id,
+        }
+    }
+}
+
 /// Recorder lifecycle owned by the daemon. `Recorder::start` is called only
 /// after the durable Starting checkpoint; `finish` must finalize the WAV before
 /// the Captured checkpoint is written.
@@ -533,15 +560,26 @@ where
         fs::create_dir_all(&self.paths.recordings)?;
         let now = Utc::now();
         let job_id = JobId::new();
-        let path = self.paths.recordings.join(format!(
-            "dictation-{}-{job_id}.wav",
-            now.format("%Y%m%dT%H%M%S%.fZ"),
-        ));
         let mut recording_settings = self.settings.clone();
         if let Some(mode) = mode {
             recording_settings.dictation_mode = mode;
         }
         let options = agentdictate_core::DictationOptions::from_settings(&recording_settings);
+        let audio_only = options.mode.is_audio();
+        let prefix = if audio_only {
+            agentdictate_runtime::AUDIO_RECORDING_PREFIX
+        } else {
+            "dictation-"
+        };
+        let path = self.paths.recordings.join(format!(
+            "{prefix}{}-{job_id}.wav",
+            now.format("%Y%m%dT%H%M%S%.fZ"),
+        ));
+        let transcription_model = if audio_only {
+            agentdictate_core::AUDIO_ONLY_MODEL.to_owned()
+        } else {
+            agentdictate_core::TRANSCRIPTION_MODEL.to_owned()
+        };
         // Publishing Starting before the recorder comes up lets the overlay
         // helper open its window in parallel with the microphone.
         self.workflow
@@ -553,7 +591,7 @@ where
                 options: Some(options),
                 audio_path: path,
                 started_at: now,
-                transcription_model: agentdictate_core::TRANSCRIPTION_MODEL.to_owned(),
+                transcription_model,
             },
             &mut self.recorder,
         ) {
@@ -594,7 +632,9 @@ where
         );
         // Warm DNS and TLS/HTTP2 in the background while the user speaks, so
         // stop-to-paste never pays a cold connection or DNS retry stall.
-        self.transcriber.prepare_connection();
+        if !audio_only {
+            self.transcriber.prepare_connection();
+        }
         Ok(job)
     }
 
@@ -618,10 +658,11 @@ where
         }
     }
 
-    /// Stops the recording and checkpoints it as `transcribing`. The
-    /// returned ticket transcribes it; hand its completion back to
-    /// `complete_transcription`.
-    pub fn stop_recording(&mut self) -> Result<ProcessingTicket<T>, DaemonError> {
+    /// Stops the recording. Text modes checkpoint as `transcribing` and return
+    /// a `ProcessingTicket` to hand back via `complete_transcription`. Audio
+    /// mode checkpoints straight to `ready_to_deliver` and delivers the WAV
+    /// file immediately.
+    pub fn stop_recording(&mut self) -> Result<StopOutcome<T>, DaemonError> {
         let stopped_at = Instant::now();
         let id = self.recording_job()?;
         let focus_at_stop = self.deliverer.observe_focus();
@@ -673,6 +714,33 @@ where
             self.recover_after_capture_checkpoint_failure(id, &error);
             return Err(error.into());
         }
+        if job.is_audio_only() {
+            let ready = match self.runtime.mark_audio_ready(id) {
+                Ok(ready) => ready,
+                Err(error) => {
+                    tracing::error!(job_id = %id, %error, "could not checkpoint audio delivery");
+                    self.settle(
+                        id,
+                        WorkflowSignal::Interrupted {
+                            job_id: id,
+                            at: JobStage::Captured,
+                            failure: FailureKind::Unexpected,
+                        },
+                    );
+                    return Err(error.into());
+                }
+            };
+            let processing = ActiveProcessing {
+                job_id: id,
+                stopped_at,
+                focus_at_stop,
+                requester: Requester::Dictation,
+            };
+            self.activity = Activity::Processing(processing);
+            self.advance(id, WorkflowSignal::AudioReady { job_id: id });
+            let delivered = self.deliver(processing, ready, Instant::now())?;
+            return Ok(StopOutcome::Delivered(delivered));
+        }
         let job = match self.runtime.begin_transcription(id) {
             Ok(job) => job,
             Err(error) => {
@@ -697,11 +765,11 @@ where
         });
         self.advance(id, WorkflowSignal::CaptureFinalized { job_id: id });
         self.publish_overlay_update();
-        Ok(ProcessingTicket::new(
+        Ok(StopOutcome::Transcribe(ProcessingTicket::new(
             job,
             self.transcriber.clone(),
             capture.encoding,
-        ))
+        )))
     }
 
     /// Records a ticket's result. Only the job the daemon is processing is
@@ -814,8 +882,13 @@ where
             },
             Requester::Window | Requester::Notification => DeliveryMethod::CopyOnly,
         };
-        self.advance(id, WorkflowSignal::TranscriptStored { job_id: id });
+        if !ready.is_audio_only() {
+            self.advance(id, WorkflowSignal::TranscriptStored { job_id: id });
+        }
         self.advance(id, WorkflowSignal::DeliveryStarted { job_id: id });
+        if ready.is_audio_only() && method == DeliveryMethod::Paste {
+            self.deliverer.wait_for_released_keys();
+        }
         let mut deliverer = Timed::new(&mut self.deliverer);
         let (delivered, gate_ran) = match method {
             DeliveryMethod::Paste => {
@@ -981,7 +1054,7 @@ where
     pub fn recorder_event(
         &mut self,
         event: RecorderEvent,
-    ) -> Result<Option<ProcessingTicket<T>>, DaemonError> {
+    ) -> Result<Option<StopOutcome<T>>, DaemonError> {
         if self.recording_job().ok() != Some(event.job_id()) {
             tracing::debug!(?event, "ignoring an event about a finished recording");
             return Ok(None);
@@ -1115,10 +1188,13 @@ where
         self.require_idle()?;
         let dictation = match self.last_dictation.clone().filter(|last| last.id == job_id) {
             Some(last) => Some(last),
-            None => self
-                .runtime
-                .job(job_id)?
-                .filter(|job| !job.final_text.trim().is_empty()),
+            None => self.runtime.job(job_id)?.filter(|job| {
+                if job.is_audio_only() {
+                    job.audio_path.is_file()
+                } else {
+                    !job.final_text.trim().is_empty()
+                }
+            }),
         };
         let Some(dictation) = dictation else {
             self.publish(Some((DictationNotice::PasteUnavailable, job_id)));
@@ -1127,12 +1203,17 @@ where
         self.paste_again(&dictation)
     }
 
-    /// Pastes `dictation`'s text again into the focused window, through the
-    /// same gate and single paste chord as a dictation. The caller refuses
-    /// it while a dictation is in flight, so it can never collide with one.
-    /// A paste no application took is announced like a dictation's, and
+    /// Pastes `dictation`'s text or audio file again into the focused window,
+    /// through the same gate and single paste chord as a dictation. The caller
+    /// refuses it while a dictation is in flight, so it can never collide with
+    /// one. A paste no application took is announced like a dictation's, and
     /// never sent again.
     fn paste_again(&mut self, dictation: &RecordingJob) -> Result<(), DaemonError> {
+        if dictation.is_audio_only() && !dictation.audio_path.is_file() {
+            return Err(DaemonError::NotPasted {
+                reason: "the recorded audio file is no longer available".to_owned(),
+            });
+        }
         self.overlay
             .confirm_ready()
             .map_err(|error| DaemonError::NotPasted {
@@ -1236,9 +1317,16 @@ where
         desktop
             .missing_tools
             .retain(|tool| *tool != MissingTool::Pactl || self.settings.audio_ducking_enabled);
+        let audio_only = self.settings.dictation_mode.is_audio();
+        // Audio mode never encodes uploads with ffmpeg and needs no API key.
+        if audio_only {
+            desktop
+                .missing_tools
+                .retain(|tool| *tool != MissingTool::Ffmpeg);
+        }
         Readiness {
             shortcut: self.status.hotkey_readiness(),
-            transcription_key: !self.settings.openai_api_key.trim().is_empty(),
+            transcription_key: audio_only || !self.settings.openai_api_key.trim().is_empty(),
             desktop,
         }
     }
@@ -1568,7 +1656,7 @@ where
     }
 
     fn cleanup_completed_audio(&self, job: &RecordingJob) {
-        if self.settings.preserve_temp_audio {
+        if self.settings.preserve_temp_audio || job.is_audio_only() {
             return;
         }
         match fs::remove_file(&job.audio_path) {

@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 /// used; `agentdictate-evaluate --model` tries another one.
 pub const TRANSCRIPTION_MODEL: &str = "gpt-transcribe";
 
+/// The model marker recorded on audio-only jobs that skip transcription.
+pub const AUDIO_ONLY_MODEL: &str = "audio";
+
 /// The user's configuration, stored in config.json. Missing keys take their
 /// defaults and unknown keys, such as retired settings, are ignored and
 /// dropped at the next save. The retired `transcription_provider` and

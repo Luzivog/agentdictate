@@ -34,7 +34,7 @@ once the unit's enablement has taken over.
 arguments it runs one command and exits:
 
 ```bash
-agentdictate start [--mode dictate|literal]
+agentdictate start [--mode dictate|literal|audio]
 agentdictate stop
 agentdictate cancel
 agentdictate paste-last
@@ -54,7 +54,7 @@ to install and apply the input-access rule. See
 [native input access](../packaging/NATIVE_ACCESS.md).
 
 **Setup screen.** The window opens on **Set up AgentDictate** while dictation
-can't work: no API key, or no access to read the shortcut or paste. Home's fix
+can't work: no API key (outside **Paste audio** mode), or no access to read the shortcut or paste. Home's fix
 card opens it too. Its four steps are optional. **Check key** asks the daemon to
 check a pasted or saved key with OpenAI, and saves a pasted key only once OpenAI
 accepts it. **Grant access** asks first, then runs the same grant as
@@ -88,8 +88,8 @@ shutdown, announce nothing.
 **Tray.** The tray runs inside the daemon as a StatusNotifier item when
 `show_tray_icon` is on. That is a `config.json` setting and it defaults to on. The
 menu has **Open AgentDictate**, **Start dictation** (**Stop dictation** while
-recording), **Start literal dictation**, **Paste last dictation**, **Cancel
-dictation**, and **Quit AgentDictate**. Opening settings launches the
+recording), **Start literal dictation**, **Record & paste audio**, **Paste last
+dictation**, **Cancel dictation**, and **Quit AgentDictate**. Opening settings launches the
 sibling `agentdictate`. Only one settings window runs at a time: it holds
 `window.lock` in the runtime directory, and a later launch writes `window.raise`,
 which that window watches to come to the front, and exits.
@@ -159,18 +159,24 @@ checkpoint in the `dictation_jobs` table before the next step starts.
    The job stores a snapshot of its dictation options, so a later retry uses the
    same ones: mode, language, context, and vocabulary, never
    credentials. The daemon starts `pw-record` (16 kHz mono PCM16, 20 ms
-   node latency) writing a WAV under `recordings/`, lowers other audio on a separate
-   thread, and launches the overlay helper. Once audio flows, the recorder owner
-   thread starts one `ffmpeg` that encodes the growing WAV to WebM/Opus (32 kbps,
-   speech mode) while you speak; every 50 ms, a feeder thread hands it what
-   `pw-record` appended. When an API key is configured, starting a recording also
-   warms the OpenAI HTTP/2 connection in the background (with stale-while-revalidate
-   DNS caching) so DNS and TLS finish while you speak instead of after you stop.
+   node latency) writing a WAV under `recordings/` (`dictation-<timestamp>-<job_id>.wav`,
+   or `audio-<timestamp>-<job_id>.wav` in audio mode), lowers other audio on a separate
+   thread, and launches the overlay helper. For text modes (`dictate` and `literal`),
+   once audio flows, the recorder owner thread starts one `ffmpeg` that encodes the
+   growing WAV to WebM/Opus (32 kbps, speech mode) while you speak (a feeder thread
+   hands it what `pw-record` appended every 50 ms), and when an API key is configured,
+   starting a recording also warms the OpenAI HTTP/2 connection in the background
+   (with stale-while-revalidate DNS caching) so DNS and TLS finish while you speak
+   instead of after you stop. Audio mode skips both `ffmpeg` encoding and connection
+   warming.
 2. **Stop.** A second press, a hold release, the tray, or `agentdictate stop`
    ends the overlay's recording look at once, but capture goes on for 300 ms
    (`STOP_TAIL`), so a word still sounding at the press is not clipped. Then the
-   WAV is finalized, ffmpeg gets the rest of its audio, and the `captured`
-   checkpoint records the length of the WAV's samples, then `transcribing`. The
+   WAV is finalized, ffmpeg gets the rest of its audio (in text modes), and the `captured`
+   checkpoint records the length of the WAV's samples. Text modes move to
+   `transcribing`; audio mode moves directly to `ready_to_deliver` (with
+   `transcription_model = "audio"`) and delivers the WAV file immediately with zero
+   API calls. The
    recorder owner thread ends a recording at **Stop recording after**, whatever
    started it, with the same tail. Esc discards the recording at once instead
    and kills its ffmpeg. A recording longer than 5 s is kept as
@@ -226,11 +232,14 @@ checkpoint in the `dictation_jobs` table before the next step starts.
    notification say "Copied — press Ctrl+V". The delivery ends as `submitted`,
    `ambiguous` (the injection itself failed), or `not_sent` (nothing was injected).
 8. **Complete.** One transaction records the dictation, with its usage numbers always
-   and its text unless **Keep transcripts** is **Don't keep**, and deletes the job row.
-   Then text older than **Keep transcripts** allows, Recovery items unchanged for 7
-   days, and cancelled recordings older than 24 hours are deleted. The WAV is then
-   deleted, and so is an expired Recovery item's, unless **Keep audio recordings** is
-   on.
+   and its text unless **Keep transcripts** is **Don't keep** (audio-only dictations
+   record 0 words, `$0.00` cost, and `NULL` text so text History stays clean), and
+   deletes the job row. Then text older than **Keep transcripts** allows, Recovery
+   items unchanged for 7 days, and cancelled recordings older than 24 hours are
+   deleted. For text modes, the WAV is then deleted, and so is an expired Recovery
+   item's, unless **Keep audio recordings** is on. Audio-mode WAV files are kept on
+   disk after delivery so the focused app can read the pasted file asynchronously
+   and **Paste last dictation** continues to work.
 
 At startup the daemon reconciles what a crash left behind. A database SQLite cannot
 read is renamed to `agentdictate.sqlite.corrupt-<unix time>` and a fresh one
@@ -238,7 +247,8 @@ started; the settings window shows where the old file went. Jobs that were start
 recording, or transcribing become `interrupted` and stay in Recovery with their audio.
 A job whose paste had started becomes `ambiguous` and is never pasted again
 automatically. Unless **Keep audio recordings** is on, startup cleanup then deletes
-the audio of finished jobs and any WAV file older than one hour that no job owns. It
+the audio of finished text-mode jobs, any regular WAV file older than one hour that
+no job owns, and any `audio-*.wav` file older than 24 hours that no job owns. It
 also applies the same retention as step 8. Writers set `secure_delete`, and deleting
 or expiring text truncates the write-ahead log, so removed text leaves the disk.
 
@@ -250,19 +260,24 @@ paste, because AgentDictate's own window has the focus.
 
 The daemon owns the X11 CLIPBOARD and PRIMARY selections itself. One long-lived
 thread keeps an unmapped window on the X server (X11 or XWayland) and answers requests
-for the text until the next delivery or until another application takes the
+for the published text or file until the next delivery or until another application takes the
 selection. Publication counts as done when the X server reports that window as the
 owner. Mutter's XWayland bridge carries both selections to native Wayland apps.
 
-| Paste shortcut setting | Selections published | Shortcut sent |
-| --- | --- | --- |
-| Automatic | Primary and clipboard | Shift+Insert |
-| Standard | Clipboard | Ctrl+V |
-| Terminal | Clipboard | Ctrl+Shift+V |
+| Paste shortcut setting | Text selections published | Text shortcut sent | Audio-mode selection & shortcut |
+| --- | --- | --- | --- |
+| Automatic | Primary and clipboard | Shift+Insert | Clipboard · Ctrl+V |
+| Standard | Clipboard | Ctrl+V | Clipboard · Ctrl+V |
+| Terminal | Clipboard | Ctrl+Shift+V | Clipboard · Ctrl+Shift+V |
 
-Automatic works for every target: terminals such as xterm, VTE, and kitty paste the
+For text modes, Automatic works for every target: terminals such as xterm, VTE, and kitty paste the
 primary selection on Shift+Insert, and GTK, Qt, Tk, Chromium, and Electron apps paste
-the clipboard. Copy-only actions publish only the clipboard.
+the clipboard. For audio mode, the selection owner publishes the recorded `.wav` file
+on `CLIPBOARD` only, advertising `x-special/gnome-copied-files`, `text/uri-list`
+(with a percent-encoded `file://` URI), and `UTF8_STRING` / `TEXT` / `STRING` path
+fallbacks, and sends `Ctrl+V` in Automatic and Standard modes because `Shift+Insert`
+does not reliably trigger `clipboardData.files` in Chromium or Electron on Linux.
+Copy-only actions publish only the clipboard.
 
 A request that arrives after the key press acknowledges the paste. Earlier requests
 do not count, because clipboard managers, Mutter's included, fetch each new clipboard

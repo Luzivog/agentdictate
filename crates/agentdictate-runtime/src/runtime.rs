@@ -260,6 +260,43 @@ impl Runtime {
         Ok(self.job(id)?.expect("updated job must be readable"))
     }
 
+    /// Moves a captured audio-mode job directly to `ready_to_deliver`,
+    /// skipping transcription completely.
+    pub fn mark_audio_ready(&mut self, id: JobId) -> Result<RecordingJob, RuntimeError> {
+        let captured = self.job(id)?.ok_or(RuntimeError::JobNotFound(id))?;
+        if captured.stage != JobStage::Captured {
+            return Err(RuntimeError::InvalidStage {
+                job_id: id,
+                expected: JobStage::Captured,
+                actual: captured.stage,
+            });
+        }
+        if !captured.is_audio_only() {
+            return Err(RuntimeError::OperationNotAllowed {
+                operation: "mark audio ready for",
+                job_id: id,
+                stage: captured.stage,
+                reason: "the job is not in audio mode",
+            });
+        }
+        self.connection.execute(
+            r#"
+            UPDATE dictation_jobs
+            SET state = 'captured', stage = 'ready_to_deliver', updated_at = ?1,
+                transcription_model = ?2, raw_transcript = '', final_text = '',
+                vocabulary_corrections = '[]', delivery_status = 'not_attempted',
+                error_message = NULL, failure_kind = NULL
+            WHERE runtime_id = ?3
+            "#,
+            params![
+                timestamp(Utc::now()),
+                agentdictate_core::AUDIO_ONLY_MODEL,
+                id.to_string(),
+            ],
+        )?;
+        Ok(self.job(id)?.expect("updated job must be readable"))
+    }
+
     /// Moves a Recovery item back to `transcribing` after an explicit
     /// "Transcribe again". A raw transcript an earlier attempt stored is
     /// kept, so it is not paid for twice. A job whose paste may already have
@@ -409,7 +446,12 @@ impl Runtime {
                 reason: "the previous paste attempt has no durable outcome yet",
             });
         }
-        if current.final_text.trim().is_empty()
+        let has_deliverable = if current.is_audio_only() {
+            !current.audio_path.as_os_str().is_empty() && current.audio_path.is_file()
+        } else {
+            !current.final_text.trim().is_empty()
+        };
+        if !has_deliverable
             || matches!(
                 current.stage,
                 JobStage::Starting
@@ -420,11 +462,16 @@ impl Runtime {
                     | JobStage::Deleted
             )
         {
+            let reason = if current.is_audio_only() && !has_deliverable {
+                "the recorded audio file is no longer available"
+            } else {
+                "the job does not have a recoverable stored transcript"
+            };
             return Err(RuntimeError::OperationNotAllowed {
                 operation: "retry delivery for",
                 job_id: id,
                 stage: current.stage,
-                reason: "the job does not have a recoverable stored transcript",
+                reason,
             });
         }
         self.connection.execute(

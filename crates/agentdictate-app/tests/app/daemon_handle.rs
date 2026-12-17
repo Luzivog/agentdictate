@@ -241,6 +241,7 @@ fn presses_during_processing_are_ignored_atomically() {
         press,
         Trigger::TrayToggle,
         Trigger::TrayStartLiteral,
+        Trigger::TrayStartAudio,
         Trigger::Hotkey(HotkeySignal::Cancelled),
     ] {
         assert!(

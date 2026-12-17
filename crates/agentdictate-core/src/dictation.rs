@@ -7,7 +7,8 @@ use crate::Settings;
 mod symbols;
 
 /// How a dictation is processed. `Literal` skips context hints and automatic
-/// corrections (see [`normalize_transcript`]).
+/// corrections (see [`normalize_transcript`]). `Audio` skips transcription
+/// altogether and delivers the recorded WAV file directly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DictationMode {
@@ -17,6 +18,26 @@ pub enum DictationMode {
     #[serde(alias = "organize")]
     Dictate,
     Literal,
+    Audio,
+}
+
+impl DictationMode {
+    /// The stored name, as config.json and the wire protocol spell it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dictate => "dictate",
+            Self::Literal => "literal",
+            Self::Audio => "audio",
+        }
+    }
+
+    /// Whether this mode delivers the recorded WAV file directly instead of
+    /// transcribing speech to text.
+    #[must_use]
+    pub const fn is_audio(self) -> bool {
+        matches!(self, Self::Audio)
+    }
 }
 
 impl fmt::Display for DictationMode {
@@ -24,6 +45,7 @@ impl fmt::Display for DictationMode {
         f.write_str(match self {
             Self::Dictate => "Dictate",
             Self::Literal => "Literal",
+            Self::Audio => "Audio",
         })
     }
 }
@@ -34,7 +56,8 @@ impl FromStr for DictationMode {
         match s {
             "Dictate" | "dictate" => Ok(Self::Dictate),
             "Literal" | "literal" => Ok(Self::Literal),
-            _ => Err("Choose Dictate or Literal".into()),
+            "Audio" | "audio" => Ok(Self::Audio),
+            _ => Err("Choose Dictate, Literal, or Audio".into()),
         }
     }
 }
@@ -168,15 +191,16 @@ pub struct DictationOptions {
 impl DictationOptions {
     pub fn from_settings(settings: &Settings) -> Self {
         let mode = settings.dictation_mode;
+        let clear_hints = matches!(mode, DictationMode::Literal | DictationMode::Audio);
         Self {
             mode,
             language: settings.language.clone(),
-            context: if mode == DictationMode::Literal {
+            context: if clear_hints {
                 String::new()
             } else {
                 settings.transcription_prompt.trim().to_owned()
             },
-            vocabulary: if mode == DictationMode::Literal {
+            vocabulary: if clear_hints {
                 Vec::new()
             } else {
                 settings.vocabulary.clone()
@@ -256,10 +280,10 @@ fn record_correction(corrections: &mut Vec<VocabularyCorrection>, alias: &str, s
 /// 3. Spoken numbers as digits (`normalize_numbers`), outside the spellings
 ///    the vocabulary pass placed.
 ///
-/// Literal mode returns the text as heard.
+/// Literal and Audio modes return the text unchanged with no corrections.
 pub fn normalize_transcript(text: &str, options: &DictationOptions) -> NormalizedText {
     match options.mode {
-        DictationMode::Literal => NormalizedText {
+        DictationMode::Literal | DictationMode::Audio => NormalizedText {
             text: text.to_owned(),
             corrections: Vec::new(),
         },

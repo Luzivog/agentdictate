@@ -74,6 +74,41 @@ fn literal_options_never_include_automatic_corrections() {
 }
 
 #[test]
+fn audio_mode_round_trips_and_skips_hints_and_normalization() {
+    assert_eq!(DictationMode::Audio.to_string(), "Audio");
+    assert_eq!(DictationMode::Audio.as_str(), "audio");
+    assert!(DictationMode::Audio.is_audio());
+    assert!(!DictationMode::Dictate.is_audio());
+    assert!(!DictationMode::Literal.is_audio());
+    assert_eq!("audio".parse::<DictationMode>(), Ok(DictationMode::Audio));
+    assert_eq!("Audio".parse::<DictationMode>(), Ok(DictationMode::Audio));
+    assert_eq!(
+        serde_json::to_string(&DictationMode::Audio).unwrap(),
+        "\"audio\""
+    );
+    assert_eq!(
+        serde_json::from_str::<DictationMode>("\"audio\"").unwrap(),
+        DictationMode::Audio
+    );
+
+    let settings = Settings {
+        dictation_mode: DictationMode::Audio,
+        transcription_prompt: "Rust and GPUI".into(),
+        vocabulary: parse_vocabulary("Codex = codecs").unwrap(),
+        ..Settings::default()
+    };
+    let options = DictationOptions::from_settings(&settings);
+    assert_eq!(options.mode, DictationMode::Audio);
+    assert!(options.context.is_empty());
+    assert!(options.vocabulary.is_empty());
+    assert!(options.keywords().is_empty());
+
+    let normalized = normalize_transcript("dash dash parallel codecs", &options);
+    assert_eq!(normalized.text, "dash dash parallel codecs");
+    assert!(normalized.corrections.is_empty());
+}
+
+#[test]
 fn configuration_is_credential_free() {
     let settings = Settings {
         openai_api_key: "never-snapshot-this".into(),

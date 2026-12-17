@@ -1339,3 +1339,126 @@ fn garbage_database_is_set_aside_and_dictation_can_start() {
     let (_, again) = Runtime::open_or_set_aside(&database_path).unwrap();
     assert!(again.is_none());
 }
+
+#[test]
+fn audio_only_job_skips_transcription_records_zero_cost_usage_and_retries_delivery() {
+    let directory = TempDir::new().unwrap();
+    let database_path = directory.path().join("agentdictate.db");
+    let recordings = directory.path().join("recordings");
+    std::fs::create_dir_all(&recordings).unwrap();
+    let audio_path = recordings.join(format!(
+        "{}20260101T000000Z-test.wav",
+        agentdictate_runtime::AUDIO_RECORDING_PREFIX
+    ));
+    std::fs::write(&audio_path, b"RIFFaudio").unwrap();
+
+    let mut runtime = Runtime::open(&database_path).unwrap();
+    let mut audio_request = request(&audio_path, agentdictate_core::AUDIO_ONLY_MODEL);
+    audio_request.options = Some(DictationOptions::from_settings(&Settings {
+        dictation_mode: agentdictate_core::DictationMode::Audio,
+        ..Settings::default()
+    }));
+    let job = runtime
+        .start_recording(audio_request, &mut crate::support::ReadyRecorder)
+        .unwrap();
+    assert!(job.is_audio_only());
+
+    runtime.capture_recording(job.id, 12.0).unwrap();
+    let ready = runtime.mark_audio_ready(job.id).unwrap();
+    assert_eq!(ready.stage, JobStage::ReadyToDeliver);
+    assert_eq!(
+        ready.transcription_model,
+        agentdictate_core::AUDIO_ONLY_MODEL
+    );
+    assert!(ready.raw_transcript.is_empty());
+    assert!(ready.final_text.is_empty());
+    assert_eq!(ready.delivery_status, DeliveryStatus::NotAttempted);
+
+    // Non-audio jobs are refused by mark_audio_ready.
+    let regular_job = runtime
+        .start_recording(
+            request(&recordings.join("dictation-1.wav"), TRANSCRIPTION_MODEL),
+            &mut crate::support::ReadyRecorder,
+        )
+        .unwrap();
+    runtime.capture_recording(regular_job.id, 4.0).unwrap();
+    assert!(matches!(
+        runtime.mark_audio_ready(regular_job.id),
+        Err(RuntimeError::OperationNotAllowed { .. })
+    ));
+
+    // Delivery retry works for audio-only jobs even with empty final_text.
+    let retried = runtime.prepare_delivery_retry(job.id).unwrap();
+    assert_eq!(retried.stage, JobStage::ReadyToDeliver);
+    let mut deliverer = CountingSubmittedDeliverer { attempts: 0 };
+    let delivered = runtime
+        .deliver_ready(
+            retried,
+            DeliveryMethod::Paste,
+            &mut HeadlessDeliveryGate,
+            &mut deliverer,
+        )
+        .unwrap();
+    assert_eq!(delivered.stage, JobStage::Delivered);
+    runtime
+        .complete_delivered(delivered.id, &Settings::default())
+        .unwrap();
+
+    // Audio-only dictations record 0 words, $0.00 cost, and NULL final_text so History stays clean.
+    let history = runtime
+        .history_page(&agentdictate_core::HistoryPageRequest::default())
+        .unwrap();
+    assert_eq!(history.total_matches, 0);
+    assert!(history.rows.is_empty());
+
+    let usage = runtime.usage().unwrap();
+    assert_eq!(usage.all_time.dictations, 1);
+    assert_eq!(usage.all_time.words, 0);
+    assert_eq!(usage.all_time.estimated_cost, 0.0);
+    assert_eq!(usage.all_time.audio_seconds, 12.0);
+}
+
+#[test]
+fn startup_cleanup_keeps_audio_mode_wavs_for_24_hours_while_pruning_regular_orphans_after_1_hour() {
+    use std::time::{Duration, SystemTime};
+
+    let directory = TempDir::new().unwrap();
+    let database_path = directory.path().join("agentdictate.db");
+    let recordings = directory.path().join("recordings");
+    std::fs::create_dir_all(&recordings).unwrap();
+    let mut runtime = Runtime::open(&database_path).unwrap();
+
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    let twenty_five_hours_ago = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+
+    let old_regular = recordings.join("dictation-old.wav");
+    let recent_audio = recordings.join("audio-recent.wav");
+    let expired_audio = recordings.join("audio-expired.wav");
+
+    for (path, mtime) in [
+        (&old_regular, two_hours_ago),
+        (&recent_audio, two_hours_ago),
+        (&expired_audio, twenty_five_hours_ago),
+    ] {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    let cleanup = runtime
+        .clean_up_finished_jobs(&Settings::default(), &recordings)
+        .unwrap();
+
+    assert_eq!(cleanup.removed_recordings, 2);
+    assert!(
+        !old_regular.exists(),
+        "regular orphan older than 1h is removed"
+    );
+    assert!(
+        recent_audio.exists(),
+        "audio-mode WAV younger than 24h is kept"
+    );
+    assert!(
+        !expired_audio.exists(),
+        "audio-mode WAV older than 24h is pruned"
+    );
+}

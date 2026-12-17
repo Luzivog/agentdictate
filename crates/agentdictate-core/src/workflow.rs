@@ -122,6 +122,10 @@ pub enum WorkflowSignal {
     CaptureFinalized {
         job_id: JobId,
     },
+    /// Audio-only capture finished and skips transcription straight to delivery.
+    AudioReady {
+        job_id: JobId,
+    },
     NoSpeechDetected {
         job_id: JobId,
     },
@@ -160,6 +164,7 @@ impl WorkflowSignal {
             | Self::FirstAudioFrameWritten { job_id }
             | Self::DiscardCommitted { job_id }
             | Self::CaptureFinalized { job_id }
+            | Self::AudioReady { job_id }
             | Self::NoSpeechDetected { job_id }
             | Self::TranscriptStored { job_id }
             | Self::DeliveryStarted { job_id }
@@ -255,6 +260,13 @@ impl Workflow {
             ) if expected == job_id => WorkflowPhase::Processing {
                 job_id,
                 stage: ProcessingStage::Transcribing,
+            },
+            (
+                WorkflowPhase::Stopping { job_id: expected },
+                WorkflowSignal::AudioReady { job_id },
+            ) if expected == job_id => WorkflowPhase::Processing {
+                job_id,
+                stage: ProcessingStage::ReadyToDeliver,
             },
             (
                 WorkflowPhase::Processing {

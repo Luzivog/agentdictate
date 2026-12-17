@@ -1,8 +1,8 @@
 //! Shell view-model contracts.
 
 use agentdictate_core::{
-    AppSnapshot, DesktopReadiness, ExposedInput, HotkeyReadiness, MissingTool, Readiness,
-    WorkflowPhase, WorkflowSnapshot,
+    AppSnapshot, DesktopReadiness, DictationMode, ExposedInput, HotkeyReadiness, MissingTool,
+    Readiness, WorkflowPhase, WorkflowSnapshot,
 };
 use agentdictate_ui::{HomeStatus, Route, ShellViewModel, needs_setup};
 
@@ -19,7 +19,7 @@ fn readiness(change: impl FnOnce(&mut Readiness)) -> Readiness {
 #[test]
 fn home_says_ready_with_the_shortcut_or_shows_the_most_important_fix() {
     assert_eq!(
-        HomeStatus::new(&readiness(|_| {}), "Ctrl+Alt+D"),
+        HomeStatus::new(&readiness(|_| {}), "Ctrl+Alt+D", DictationMode::Dictate),
         HomeStatus::Ready {
             shortcut: "Ctrl+Alt+D".to_owned()
         }
@@ -27,9 +27,25 @@ fn home_says_ready_with_the_shortcut_or_shows_the_most_important_fix() {
     assert_eq!(
         HomeStatus::new(
             &readiness(|readiness| readiness.shortcut = HotkeyReadiness::Starting),
-            "Ctrl+Space"
+            "Ctrl+Space",
+            DictationMode::Dictate,
         ),
         HomeStatus::Starting
+    );
+
+    // Audio mode requires neither an OpenAI API key nor ffmpeg.
+    assert_eq!(
+        HomeStatus::new(
+            &readiness(|readiness| {
+                readiness.transcription_key = false;
+                readiness.desktop.missing_tools = vec![MissingTool::Ffmpeg];
+            }),
+            "Ctrl+Space",
+            DictationMode::Audio,
+        ),
+        HomeStatus::Ready {
+            shortcut: "Ctrl+Space".to_owned()
+        }
     );
 
     // Nothing works without a key, so it outranks a slower upload.
@@ -39,6 +55,7 @@ fn home_says_ready_with_the_shortcut_or_shows_the_most_important_fix() {
             readiness.desktop.missing_tools = vec![MissingTool::Ffmpeg];
         }),
         "Ctrl+Space",
+        DictationMode::Dictate,
     ) else {
         panic!("a missing key needs a fix");
     };
@@ -53,6 +70,7 @@ fn home_says_ready_with_the_shortcut_or_shows_the_most_important_fix() {
             readiness.desktop.missing_tools = vec![MissingTool::Ffmpeg];
         }),
         "Ctrl+Space",
+        DictationMode::Dictate,
     ) else {
         panic!("world-readable keyboards need a fix");
     };
@@ -81,6 +99,7 @@ fn the_exposed_input_fix_deletes_the_open_rule_before_setup_access() {
                 });
             }),
             "Ctrl+Space",
+            DictationMode::Dictate,
         ) else {
             panic!("world-readable keyboards need a fix");
         };
@@ -107,14 +126,22 @@ fn the_exposed_input_fix_deletes_the_open_rule_before_setup_access() {
 
 #[test]
 fn setup_opens_until_the_key_the_shortcut_and_pasting_all_work() {
-    assert!(!needs_setup(&readiness(|_| {})));
+    assert!(!needs_setup(&readiness(|_| {}), DictationMode::Dictate));
+    // Audio mode never requires an OpenAI API key.
+    assert!(!needs_setup(
+        &readiness(|readiness| readiness.transcription_key = false),
+        DictationMode::Audio,
+    ));
     // A shortcut still starting, a slower upload or a world-readable
     // keyboard don't stop dictation.
-    assert!(!needs_setup(&readiness(|readiness| {
-        readiness.shortcut = HotkeyReadiness::Starting;
-        readiness.desktop.missing_tools = vec![MissingTool::Ffmpeg];
-        readiness.desktop.exposed_input = Some(ExposedInput { rule: None });
-    })));
+    assert!(!needs_setup(
+        &readiness(|readiness| {
+            readiness.shortcut = HotkeyReadiness::Starting;
+            readiness.desktop.missing_tools = vec![MissingTool::Ffmpeg];
+            readiness.desktop.exposed_input = Some(ExposedInput { rule: None });
+        }),
+        DictationMode::Dictate,
+    ));
     for broken in [
         readiness(|readiness| readiness.transcription_key = false),
         readiness(|readiness| {
@@ -124,8 +151,12 @@ fn setup_opens_until_the_key_the_shortcut_and_pasting_all_work() {
         }),
         readiness(|readiness| readiness.desktop.paste_access = false),
     ] {
-        assert!(needs_setup(&broken), "{broken:?}");
+        assert!(needs_setup(&broken, DictationMode::Dictate), "{broken:?}");
     }
+    assert!(needs_setup(
+        &readiness(|readiness| readiness.desktop.paste_access = false),
+        DictationMode::Audio,
+    ));
 }
 
 #[test]
@@ -140,13 +171,17 @@ fn the_status_snapshot_brings_readiness_and_the_recovery_count() {
         history_set_aside: None,
     };
 
-    let model = ShellViewModel::from_app_snapshot(snapshot.clone());
+    let model = ShellViewModel::from_app_snapshot(snapshot.clone(), DictationMode::Dictate);
 
-    // Without a key, the window opens on Setup.
+    // Without a key, the window opens on Setup in Dictate mode...
     assert_eq!(model.active_route, Route::Setup);
     assert_eq!(model.workspace.readiness, snapshot.readiness);
     assert_eq!(model.workspace.history.recovery.item_count, 3);
     assert_eq!(model.workspace.daemon_banner(), None);
+
+    // ...and on Home in Audio mode.
+    let audio_model = ShellViewModel::from_app_snapshot(snapshot, DictationMode::Audio);
+    assert_eq!(audio_model.active_route, Route::Home);
 }
 
 #[test]

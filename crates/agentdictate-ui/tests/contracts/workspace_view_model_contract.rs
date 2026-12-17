@@ -83,6 +83,7 @@ fn recovery_items_offer_the_retry_their_state_needs_and_say_when_they_expire() {
         error_message: None,
         failure: None,
         audio_present: true,
+        audio_only: false,
         delivery_ambiguous: false,
     };
     let recoveries = [

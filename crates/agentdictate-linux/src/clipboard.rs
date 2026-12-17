@@ -14,7 +14,9 @@
 //! the text as soon as ownership changes, which is before the chord.
 
 use std::{
-    fmt,
+    fmt::{self, Write as _},
+    os::unix::ffi::OsStrExt as _,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         mpsc::{self, RecvTimeoutError, TryRecvError},
@@ -45,6 +47,29 @@ x11rb::atom_manager! {
         TARGETS,
         TEXT,
         UTF8_STRING,
+        TEXT_URI_LIST: b"text/uri-list",
+        GNOME_COPIED_FILES: b"x-special/gnome-copied-files",
+    }
+}
+
+/// What `SelectionOwner` serves on the claimed X11 selections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardContent {
+    Text(String),
+    File(PathBuf),
+}
+
+impl ClipboardContent {
+    fn max_payload_bytes(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::File(path) => {
+                let uri = file_uri(path);
+                let gnome = "copy\n".len() + uri.len();
+                let uri_list = uri.len() + "\r\n".len();
+                gnome.max(uri_list).max(path.as_os_str().len())
+            }
+        }
     }
 }
 
@@ -84,7 +109,7 @@ impl fmt::Display for ClipboardError {
             Self::Display(error) => write!(formatter, "X server unavailable: {error}"),
             Self::TooLarge { bytes, limit } => write!(
                 formatter,
-                "the text is {bytes} bytes, more than one X request carries ({limit})"
+                "the clipboard content is {bytes} bytes, more than one X request carries ({limit})"
             ),
             Self::NotOwned(selection) => {
                 write!(
@@ -124,22 +149,53 @@ impl SelectionOwner {
         selections: &[ClipboardSelection],
         deadline: Instant,
     ) -> Result<(), ClipboardError> {
+        self.publish_content(
+            ClipboardContent::Text(text.to_owned()),
+            selections,
+            deadline,
+        )
+    }
+
+    /// Serves `path` as a copied file (`x-special/gnome-copied-files`,
+    /// `text/uri-list`, and path text fallbacks) on exactly `selections`.
+    pub fn publish_file(
+        &mut self,
+        path: &Path,
+        selections: &[ClipboardSelection],
+        deadline: Instant,
+    ) -> Result<(), ClipboardError> {
+        self.publish_content(
+            ClipboardContent::File(path.to_path_buf()),
+            selections,
+            deadline,
+        )
+    }
+
+    /// Serves `content` on exactly `selections`, releasing any other selection
+    /// this owner still holds. Returns once the X server reports AgentDictate
+    /// as the owner of every requested selection.
+    pub fn publish_content(
+        &mut self,
+        content: ClipboardContent,
+        selections: &[ClipboardSelection],
+        deadline: Instant,
+    ) -> Result<(), ClipboardError> {
         if let Some(worker) = &self.worker {
-            match worker.claim(text, selections, deadline) {
+            match worker.claim(content.clone(), selections, deadline) {
                 Err(ClipboardError::Stopped) => self.worker = None,
                 result => return result,
             }
         }
         let worker = self.worker.insert(Worker::start(deadline)?);
-        worker.claim(text, selections, deadline)
+        worker.claim(content, selections, deadline)
     }
 
-    /// Waits until `until` for an application to request the published text
+    /// Waits until `until` for an application to request the published content
     /// at or after `since`, the paste key press, and returns when it did.
-    pub fn text_requested_since(&self, since: Instant, until: Instant) -> Option<Instant> {
+    pub fn content_requested_since(&self, since: Instant, until: Instant) -> Option<Instant> {
         let shared = &self.worker.as_ref()?.shared;
         let (published, _) = shared
-            .text_requested
+            .content_requested
             .wait_timeout_while(
                 lock(&shared.published),
                 until.saturating_duration_since(Instant::now()),
@@ -147,7 +203,7 @@ impl SelectionOwner {
             )
             .unwrap_or_else(PoisonError::into_inner);
         published
-            .last_text_request
+            .last_content_request
             .filter(|requested| *requested >= since)
     }
 }
@@ -164,12 +220,12 @@ struct Worker {
 #[derive(Default)]
 struct Shared {
     published: Mutex<Published>,
-    text_requested: Condvar,
+    content_requested: Condvar,
 }
 
 enum Command {
     Claim {
-        text: String,
+        content: ClipboardContent,
         selections: Vec<ClipboardSelection>,
         reply: mpsc::SyncSender<Result<(), ClipboardError>>,
     },
@@ -213,14 +269,14 @@ impl Worker {
 
     fn claim(
         &self,
-        text: &str,
+        content: ClipboardContent,
         selections: &[ClipboardSelection],
         deadline: Instant,
     ) -> Result<(), ClipboardError> {
         let (reply, replied) = mpsc::sync_channel(1);
         self.commands
             .send(Command::Claim {
-                text: text.to_owned(),
+                content,
                 selections: selections.to_vec(),
                 reply,
             })
@@ -339,11 +395,11 @@ impl Owner {
         loop {
             match commands.try_recv() {
                 Ok(Command::Claim {
-                    text,
+                    content,
                     selections,
                     reply,
                 }) => {
-                    let _ = reply.send(self.claim(shared, text, &selections));
+                    let _ = reply.send(self.claim(shared, content, &selections));
                 }
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return None,
                 Err(TryRecvError::Empty) => return Some(()),
@@ -354,10 +410,13 @@ impl Owner {
     fn claim(
         &self,
         shared: &Shared,
-        text: String,
+        content: ClipboardContent,
         selections: &[ClipboardSelection],
     ) -> Result<(), ClipboardError> {
-        check_size(text.len(), self.connection.maximum_request_bytes())?;
+        check_size(
+            content.max_payload_bytes(),
+            self.connection.maximum_request_bytes(),
+        )?;
         for selection in selections {
             self.connection
                 .set_selection_owner(self.window, self.atoms.selection(*selection), CURRENT_TIME)
@@ -387,7 +446,7 @@ impl Owner {
             }
         }
         self.connection.flush().map_err(failed)?;
-        lock(&shared.published).publish(text, &served);
+        lock(&shared.published).publish(content, &served);
         match selections
             .iter()
             .find(|selection| !served.contains(selection))
@@ -399,7 +458,7 @@ impl Owner {
 
     fn answer(&self, shared: &Shared, request: &SelectionRequestEvent) -> Result<(), ReplyError> {
         let answer = lock(&shared.published).answer(&self.atoms, request, Instant::now());
-        shared.text_requested.notify_all();
+        shared.content_requested.notify_all();
         // Obsolete clients name no property; ICCCM replies on the target.
         let property = match request.property {
             NONE => request.target,
@@ -417,7 +476,7 @@ impl Owner {
                 )?;
                 property
             }
-            Answer::Text { type_, bytes } => {
+            Answer::Content { type_, bytes } => {
                 self.connection.change_property8(
                     PropMode::REPLACE,
                     request.requestor,
@@ -489,14 +548,14 @@ fn check_size(bytes: usize, maximum_request_bytes: usize) -> Result<(), Clipboar
     }
 }
 
-/// The published text and the selections serving it.
+/// The published content and the selections serving it.
 #[derive(Debug, Default)]
 struct Published {
-    text: String,
+    content: Option<ClipboardContent>,
     clipboard: bool,
     primary: bool,
-    /// When the latest request for the text itself, not its targets, came.
-    last_text_request: Option<Instant>,
+    /// When the latest request for the content itself, not its targets, came.
+    last_content_request: Option<Instant>,
 }
 
 /// How the owner answers one selection request.
@@ -504,16 +563,16 @@ struct Published {
 enum Answer {
     Refuse,
     Targets(Vec<Atom>),
-    Text { type_: Atom, bytes: Vec<u8> },
+    Content { type_: Atom, bytes: Vec<u8> },
 }
 
 impl Published {
-    /// Serves `text` on exactly `served`, forgetting any earlier request.
-    fn publish(&mut self, text: String, served: &[ClipboardSelection]) {
-        self.text = text;
+    /// Serves `content` on exactly `served`, forgetting any earlier request.
+    fn publish(&mut self, content: ClipboardContent, served: &[ClipboardSelection]) {
         self.clipboard = served.contains(&ClipboardSelection::Clipboard);
         self.primary = served.contains(&ClipboardSelection::Primary);
-        self.last_text_request = None;
+        self.content = (self.clipboard || self.primary).then_some(content);
+        self.last_content_request = None;
     }
 
     fn serves(&self, selection: ClipboardSelection) -> bool {
@@ -523,7 +582,7 @@ impl Published {
         }
     }
 
-    /// Another application took `selection`. The text is dropped once no
+    /// Another application took `selection`. The content is dropped once no
     /// selection serves it.
     fn lose(&mut self, selection: ClipboardSelection) {
         match selection {
@@ -531,43 +590,105 @@ impl Published {
             ClipboardSelection::Primary => self.primary = false,
         }
         if !self.clipboard && !self.primary {
-            self.text.clear();
+            self.content = None;
         }
     }
 
     fn requested_since(&self, since: Instant) -> bool {
-        self.last_text_request
+        self.last_content_request
             .is_some_and(|requested| requested >= since)
     }
 
-    /// Offers the text as UTF-8 (`UTF8_STRING`, and `TEXT` in the owner's
-    /// choice of encoding) and as Latin-1 `STRING`, and records when the
-    /// text itself was requested.
+    /// Answers one selection request for the published text or file, and
+    /// records when the content itself (not `TARGETS`) was requested.
     fn answer(&mut self, atoms: &Atoms, request: &SelectionRequestEvent, now: Instant) -> Answer {
         let owned = atoms
             .selection_named(request.selection)
             .is_some_and(|selection| self.serves(selection));
-        let string = Atom::from(AtomEnum::STRING);
-        let answer = match request.target {
-            _ if !owned => Answer::Refuse,
-            target if target == atoms.TARGETS => {
-                return Answer::Targets(vec![atoms.TARGETS, atoms.UTF8_STRING, atoms.TEXT, string]);
-            }
-            target if target == atoms.UTF8_STRING || target == atoms.TEXT => Answer::Text {
-                type_: atoms.UTF8_STRING,
-                bytes: self.text.as_bytes().to_vec(),
-            },
-            target if target == string => Answer::Text {
-                type_: string,
-                bytes: latin1(&self.text),
-            },
-            _ => Answer::Refuse,
+        let Some(content) = owned.then_some(self.content.as_ref()).flatten() else {
+            return Answer::Refuse;
         };
-        if matches!(answer, Answer::Text { .. }) {
-            self.last_text_request = Some(now);
+        let string = Atom::from(AtomEnum::STRING);
+        let answer = match content {
+            ClipboardContent::Text(text) => match request.target {
+                target if target == atoms.TARGETS => {
+                    return Answer::Targets(vec![
+                        atoms.TARGETS,
+                        atoms.UTF8_STRING,
+                        atoms.TEXT,
+                        string,
+                    ]);
+                }
+                target if target == atoms.UTF8_STRING || target == atoms.TEXT => Answer::Content {
+                    type_: atoms.UTF8_STRING,
+                    bytes: text.as_bytes().to_vec(),
+                },
+                target if target == string => Answer::Content {
+                    type_: string,
+                    bytes: latin1(text),
+                },
+                _ => Answer::Refuse,
+            },
+            ClipboardContent::File(path) => match request.target {
+                target if target == atoms.TARGETS => {
+                    return Answer::Targets(vec![
+                        atoms.TARGETS,
+                        atoms.GNOME_COPIED_FILES,
+                        atoms.TEXT_URI_LIST,
+                        atoms.UTF8_STRING,
+                        atoms.TEXT,
+                        string,
+                    ]);
+                }
+                target if target == atoms.TEXT_URI_LIST => {
+                    let uri = file_uri(path);
+                    Answer::Content {
+                        type_: atoms.TEXT_URI_LIST,
+                        bytes: format!("{uri}\r\n").into_bytes(),
+                    }
+                }
+                target if target == atoms.GNOME_COPIED_FILES => {
+                    let uri = file_uri(path);
+                    Answer::Content {
+                        type_: atoms.GNOME_COPIED_FILES,
+                        bytes: format!("copy\n{uri}").into_bytes(),
+                    }
+                }
+                target if target == atoms.UTF8_STRING || target == atoms.TEXT => Answer::Content {
+                    type_: atoms.UTF8_STRING,
+                    bytes: path.to_string_lossy().as_bytes().to_vec(),
+                },
+                target if target == string => Answer::Content {
+                    type_: string,
+                    bytes: latin1(&path.to_string_lossy()),
+                },
+                _ => Answer::Refuse,
+            },
+        };
+        if matches!(answer, Answer::Content { .. }) {
+            self.last_content_request = Some(now);
         }
         answer
     }
+}
+
+/// Formats `path` as a `file://` URI per RFC 2483 / RFC 3986, keeping `/` and
+/// unreserved ASCII characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`)
+/// unencoded and percent-encoding every other byte in uppercase hex.
+#[must_use]
+pub fn file_uri(path: &Path) -> String {
+    let bytes = path.as_os_str().as_bytes();
+    let mut uri = String::with_capacity("file://".len() + bytes.len());
+    uri.push_str("file://");
+    for &byte in bytes {
+        if byte == b'/' || byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+        {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri
 }
 
 /// ICCCM's `STRING` is ISO Latin-1; characters outside it become `?`.
@@ -588,6 +709,8 @@ mod tests {
         TARGETS: 301,
         TEXT: 302,
         UTF8_STRING: 303,
+        TEXT_URI_LIST: 305,
+        GNOME_COPIED_FILES: 306,
     };
     const IMAGE_PNG: Atom = 304;
     // Predefined atoms, identical on every X server.
@@ -609,12 +732,18 @@ mod tests {
 
     fn published(text: &str, served: &[ClipboardSelection]) -> Published {
         let mut published = Published::default();
-        published.publish(text.to_owned(), served);
+        published.publish(ClipboardContent::Text(text.to_owned()), served);
         published
     }
 
-    fn text(type_: Atom, bytes: &[u8]) -> Answer {
-        Answer::Text {
+    fn published_file(path: impl AsRef<Path>, served: &[ClipboardSelection]) -> Published {
+        let mut published = Published::default();
+        published.publish(ClipboardContent::File(path.as_ref().to_path_buf()), served);
+        published
+    }
+
+    fn content(type_: Atom, bytes: &[u8]) -> Answer {
+        Answer::Content {
             type_,
             bytes: bytes.to_vec(),
         }
@@ -632,7 +761,7 @@ mod tests {
             ),
             Answer::Targets(vec![ATOMS.TARGETS, ATOMS.UTF8_STRING, ATOMS.TEXT, STRING])
         );
-        assert_eq!(published.last_text_request, None);
+        assert_eq!(published.last_content_request, None);
     }
 
     #[test]
@@ -646,12 +775,12 @@ mod tests {
         for target in [ATOMS.UTF8_STRING, ATOMS.TEXT] {
             assert_eq!(
                 published.answer(&ATOMS, &request(PRIMARY, target), now),
-                text(ATOMS.UTF8_STRING, "Déjà vu €5".as_bytes())
+                content(ATOMS.UTF8_STRING, "Déjà vu €5".as_bytes())
             );
         }
         assert_eq!(
             published.answer(&ATOMS, &request(ATOMS.CLIPBOARD, STRING), now),
-            text(STRING, b"D\xe9j\xe0 vu ?5")
+            content(STRING, b"D\xe9j\xe0 vu ?5")
         );
         assert_eq!(
             published.answer(&ATOMS, &request(ATOMS.CLIPBOARD, IMAGE_PNG), now),
@@ -662,12 +791,15 @@ mod tests {
     #[test]
     fn only_the_published_selections_serve_the_text() {
         let mut published = published("transcript", &[ClipboardSelection::Primary]);
-        published.publish("copied".to_owned(), &[ClipboardSelection::Clipboard]);
+        published.publish(
+            ClipboardContent::Text("copied".to_owned()),
+            &[ClipboardSelection::Clipboard],
+        );
         let now = Instant::now();
 
         assert_eq!(
             published.answer(&ATOMS, &request(ATOMS.CLIPBOARD, ATOMS.UTF8_STRING), now),
-            text(ATOMS.UTF8_STRING, b"copied")
+            content(ATOMS.UTF8_STRING, b"copied")
         );
         assert_eq!(
             published.answer(&ATOMS, &request(PRIMARY, ATOMS.UTF8_STRING), now),
@@ -676,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_another_application_took_is_refused_and_the_text_dropped_with_the_last() {
+    fn a_selection_another_application_took_is_refused_and_the_content_dropped_with_the_last() {
         let mut published = published(
             "transcript",
             &[ClipboardSelection::Clipboard, ClipboardSelection::Primary],
@@ -690,7 +822,7 @@ mod tests {
         );
         assert_eq!(
             published.answer(&ATOMS, &request(ATOMS.CLIPBOARD, ATOMS.UTF8_STRING), now),
-            text(ATOMS.UTF8_STRING, b"transcript")
+            content(ATOMS.UTF8_STRING, b"transcript")
         );
 
         published.lose(ClipboardSelection::Clipboard);
@@ -698,11 +830,11 @@ mod tests {
             published.answer(&ATOMS, &request(ATOMS.CLIPBOARD, ATOMS.UTF8_STRING), now),
             Answer::Refuse
         );
-        assert!(published.text.is_empty());
+        assert!(published.content.is_none());
     }
 
     #[test]
-    fn only_a_text_request_after_the_key_press_acknowledges_the_paste() {
+    fn only_a_content_request_after_the_key_press_acknowledges_the_paste() {
         let mut published = published("transcript", &[ClipboardSelection::Clipboard]);
         let published_at = Instant::now();
         let key_pressed = published_at + Duration::from_millis(25);
@@ -730,10 +862,124 @@ mod tests {
         assert!(published.requested_since(key_pressed));
 
         published.publish(
-            "next transcript".to_owned(),
+            ClipboardContent::Text("next transcript".to_owned()),
             &[ClipboardSelection::Clipboard],
         );
         assert!(!published.requested_since(key_pressed));
+    }
+
+    #[test]
+    fn file_targets_advertise_gnome_uri_list_and_text_fallbacks_without_acknowledging() {
+        let mut published = published_file(
+            "/home/user/.local/share/agentdictate/recordings/audio-1.wav",
+            &[ClipboardSelection::Clipboard],
+        );
+
+        assert_eq!(
+            published.answer(
+                &ATOMS,
+                &request(ATOMS.CLIPBOARD, ATOMS.TARGETS),
+                Instant::now()
+            ),
+            Answer::Targets(vec![
+                ATOMS.TARGETS,
+                ATOMS.GNOME_COPIED_FILES,
+                ATOMS.TEXT_URI_LIST,
+                ATOMS.UTF8_STRING,
+                ATOMS.TEXT,
+                STRING,
+            ])
+        );
+        assert_eq!(published.last_content_request, None);
+    }
+
+    #[test]
+    fn file_content_serves_uri_list_gnome_copied_files_and_text_fallbacks() {
+        let path = "/tmp/my clips/audio #1?q=100%/café €5.wav";
+        let expected_uri =
+            "file:///tmp/my%20clips/audio%20%231%3Fq%3D100%25/caf%C3%A9%20%E2%82%AC5.wav";
+        let mut published = published_file(path, &[ClipboardSelection::Clipboard]);
+        let now = Instant::now();
+
+        assert_eq!(
+            published.answer(&ATOMS, &request(ATOMS.CLIPBOARD, ATOMS.TEXT_URI_LIST), now),
+            content(
+                ATOMS.TEXT_URI_LIST,
+                format!("{expected_uri}\r\n").as_bytes()
+            )
+        );
+        assert_eq!(
+            published.answer(
+                &ATOMS,
+                &request(ATOMS.CLIPBOARD, ATOMS.GNOME_COPIED_FILES),
+                now
+            ),
+            content(
+                ATOMS.GNOME_COPIED_FILES,
+                format!("copy\n{expected_uri}").as_bytes()
+            )
+        );
+        for target in [ATOMS.UTF8_STRING, ATOMS.TEXT] {
+            assert_eq!(
+                published.answer(&ATOMS, &request(ATOMS.CLIPBOARD, target), now),
+                content(ATOMS.UTF8_STRING, path.as_bytes())
+            );
+        }
+        assert_eq!(
+            published.answer(&ATOMS, &request(ATOMS.CLIPBOARD, STRING), now),
+            content(STRING, b"/tmp/my clips/audio #1?q=100%/caf\xe9 ?5.wav")
+        );
+        assert_eq!(
+            published.answer(&ATOMS, &request(ATOMS.CLIPBOARD, IMAGE_PNG), now),
+            Answer::Refuse
+        );
+        assert_eq!(
+            published.answer(&ATOMS, &request(PRIMARY, ATOMS.TEXT_URI_LIST), now),
+            Answer::Refuse
+        );
+    }
+
+    #[test]
+    fn file_uri_keeps_unreserved_chars_and_slashes_and_percent_encodes_everything_else() {
+        assert_eq!(
+            file_uri(Path::new("/home/a-b_c.d~1/audio-2026.wav")),
+            "file:///home/a-b_c.d~1/audio-2026.wav"
+        );
+        assert_eq!(
+            file_uri(Path::new("/tmp/a b/#?%/café.wav")),
+            "file:///tmp/a%20b/%23%3F%25/caf%C3%A9.wav"
+        );
+    }
+
+    #[test]
+    fn file_content_request_after_key_press_acknowledges_the_paste() {
+        let mut published = published_file("/tmp/audio-1.wav", &[ClipboardSelection::Clipboard]);
+        let published_at = Instant::now();
+        let key_pressed = published_at + Duration::from_millis(25);
+
+        published.answer(
+            &ATOMS,
+            &request(ATOMS.CLIPBOARD, ATOMS.GNOME_COPIED_FILES),
+            published_at + Duration::from_millis(2),
+        );
+        assert!(!published.requested_since(key_pressed));
+
+        published.answer(
+            &ATOMS,
+            &request(ATOMS.CLIPBOARD, ATOMS.TARGETS),
+            key_pressed + Duration::from_millis(3),
+        );
+        assert!(!published.requested_since(key_pressed));
+
+        published.answer(
+            &ATOMS,
+            &request(ATOMS.CLIPBOARD, ATOMS.TEXT_URI_LIST),
+            key_pressed + Duration::from_millis(4),
+        );
+        assert!(published.requested_since(key_pressed));
+
+        published.lose(ClipboardSelection::Clipboard);
+        assert!(published.content.is_none());
     }
 
     #[test]

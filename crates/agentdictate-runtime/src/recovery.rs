@@ -22,18 +22,22 @@ impl Runtime {
                         | JobStage::Cancelled
                 )
             })
-            .map(|job| RecoverySnapshot {
-                job_id: job.id,
-                stage: job.stage,
-                updated_at: job.updated_at,
-                expires_at: job.updated_at + recovery_lifetime(job.stage),
-                duration_seconds: job.duration_seconds,
-                raw_transcript: job.raw_transcript,
-                final_text: job.final_text,
-                error_message: job.error_message,
-                failure: job.failure,
-                audio_present: job.audio_path.is_file(),
-                delivery_ambiguous: job.delivery_status == DeliveryStatus::Ambiguous,
+            .map(|job| {
+                let audio_only = job.is_audio_only();
+                RecoverySnapshot {
+                    job_id: job.id,
+                    stage: job.stage,
+                    updated_at: job.updated_at,
+                    expires_at: job.updated_at + recovery_lifetime(job.stage),
+                    duration_seconds: job.duration_seconds,
+                    raw_transcript: job.raw_transcript,
+                    final_text: job.final_text,
+                    error_message: job.error_message,
+                    failure: job.failure,
+                    audio_present: job.audio_path.is_file(),
+                    audio_only,
+                    delivery_ambiguous: job.delivery_status == DeliveryStatus::Ambiguous,
+                }
             })
             .collect())
     }

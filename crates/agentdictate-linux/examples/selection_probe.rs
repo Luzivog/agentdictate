@@ -44,7 +44,7 @@ fn main() -> io::Result<()> {
             }
             "requested" => {
                 let window = Duration::from_millis(argument.parse().unwrap_or(0));
-                match owner.text_requested_since(pressed, pressed + window) {
+                match owner.content_requested_since(pressed, pressed + window) {
                     Some(requested) => {
                         format!(
                             "requested {}",

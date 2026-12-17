@@ -309,7 +309,7 @@ fn a_dictation_is_pasted_once_and_says_copied_whenever_the_paste_is_not_confirme
         );
         daemon.set_notifier(notifier);
         let started = daemon.start_recording().unwrap();
-        let ticket = daemon.stop_recording().unwrap();
+        let ticket = super::support::stop_ticket(&mut daemon);
         let completion = TranscriptionCompletion {
             finished_at: Instant::now() + waited,
             ..ticket.run()

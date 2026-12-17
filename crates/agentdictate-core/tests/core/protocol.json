@@ -1,5 +1,5 @@
 {
-  "protocol_version": 17,
+  "protocol_version": 18,
   "samples": {
     "commands": [
       {
@@ -11,6 +11,10 @@
       {
         "command": "start_recording",
         "mode": "literal"
+      },
+      {
+        "command": "start_recording",
+        "mode": "audio"
       },
       {
         "command": "stop_recording"
@@ -132,6 +136,13 @@
       },
       {
         "change": {
+          "setting": "dictation_mode",
+          "value": "audio"
+        },
+        "command": "change_setting"
+      },
+      {
+        "change": {
           "setting": "paste_shortcut",
           "value": "terminal"
         },
@@ -176,12 +187,12 @@
     "envelopes": [
       {
         "command": "get_snapshot",
-        "protocol_version": 17
+        "protocol_version": 18
       },
       {
         "error": "microphone unavailable",
         "message": "command_rejected",
-        "protocol_version": 17
+        "protocol_version": 18
       }
     ],
     "readiness": [
