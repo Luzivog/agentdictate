@@ -15,7 +15,7 @@ use agentdictate_runtime::{
     HeadlessDeliveryGate, JobFailure, ObservedFocus, Recorder, RecordingJob, RecordingRequest,
     Runtime, RuntimeError, StoredTranscript,
 };
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use thiserror::Error;
 
 use crate::{
@@ -566,15 +566,14 @@ where
         }
         let options = agentdictate_core::DictationOptions::from_settings(&recording_settings);
         let audio_only = options.mode.is_audio();
-        let prefix = if audio_only {
-            agentdictate_runtime::AUDIO_RECORDING_PREFIX
+        let path = if audio_only {
+            audio_recording_path(&self.paths.recordings, now.with_timezone(&Local))
         } else {
-            "dictation-"
+            self.paths.recordings.join(format!(
+                "dictation-{}-{job_id}.wav",
+                now.format("%Y%m%dT%H%M%S%.fZ"),
+            ))
         };
-        let path = self.paths.recordings.join(format!(
-            "{prefix}{}-{job_id}.wav",
-            now.format("%Y%m%dT%H%M%S%.fZ"),
-        ));
         let transcription_model = if audio_only {
             agentdictate_core::AUDIO_ONLY_MODEL.to_owned()
         } else {
@@ -1708,6 +1707,28 @@ pub(crate) fn copied(job: RecordingJob) -> Result<RecordingJob, DaemonError> {
     }
 }
 
+/// Picks a clean local-time filename for an audio-mode recording
+/// (`audio-YYYY-MM-DD-HH-MM-SS.wav`), appending `-2`, `-3`, ... only when
+/// another recording already took that second.
+fn audio_recording_path(
+    recordings_dir: &std::path::Path,
+    started_at: DateTime<Local>,
+) -> std::path::PathBuf {
+    let prefix = agentdictate_runtime::AUDIO_RECORDING_PREFIX;
+    let stamp = started_at.format("%Y-%m-%d-%H-%M-%S");
+    let base = recordings_dir.join(format!("{prefix}{stamp}.wav"));
+    if !base.exists() {
+        return base;
+    }
+    for suffix in 2_u32.. {
+        let candidate = recordings_dir.join(format!("{prefix}{stamp}-{suffix}.wav"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("u32 suffix space cannot be exhausted by files in one second")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1794,5 +1815,23 @@ mod tests {
             delivered_notice(DeliveryMethod::CopyOnly, false),
             Some(DictationNotice::Copied)
         );
+    }
+
+    #[test]
+    fn audio_recording_path_uses_clean_timestamp_and_disambiguates_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let timestamp = Local::now();
+        let stamp = timestamp.format("%Y-%m-%d-%H-%M-%S");
+
+        let first = audio_recording_path(dir.path(), timestamp);
+        assert_eq!(first, dir.path().join(format!("audio-{stamp}.wav")));
+
+        std::fs::write(&first, b"wav").unwrap();
+        let second = audio_recording_path(dir.path(), timestamp);
+        assert_eq!(second, dir.path().join(format!("audio-{stamp}-2.wav")));
+
+        std::fs::write(&second, b"wav").unwrap();
+        let third = audio_recording_path(dir.path(), timestamp);
+        assert_eq!(third, dir.path().join(format!("audio-{stamp}-3.wav")));
     }
 }

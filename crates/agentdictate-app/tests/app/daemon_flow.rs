@@ -1555,15 +1555,17 @@ fn audio_mode_delivers_immediately_without_transcribing_warming_or_deleting_wav(
         started.transcription_model,
         agentdictate_core::AUDIO_ONLY_MODEL
     );
+    let audio_name = started
+        .audio_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert!(
-        started
-            .audio_path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with(agentdictate_runtime::AUDIO_RECORDING_PREFIX),
-        "audio mode recording uses audio- prefix: {}",
-        started.audio_path.display()
+        audio_name.starts_with(agentdictate_runtime::AUDIO_RECORDING_PREFIX)
+            && audio_name.ends_with(".wav")
+            && !audio_name.contains(&started.id.to_string()),
+        "audio mode recording uses a clean timestamped audio- filename without job UUID: {audio_name}",
     );
     assert_eq!(warmups.load(Ordering::SeqCst), 0);
 

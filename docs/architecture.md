@@ -160,7 +160,7 @@ checkpoint in the `dictation_jobs` table before the next step starts.
    same ones: mode, language, context, and vocabulary, never
    credentials. The daemon starts `pw-record` (16 kHz mono PCM16, 20 ms
    node latency) writing a WAV under `recordings/` (`dictation-<timestamp>-<job_id>.wav`,
-   or `audio-<timestamp>-<job_id>.wav` in audio mode), lowers other audio on a separate
+   or `audio-YYYY-MM-DD-HH-MM-SS.wav` in audio mode), lowers other audio on a separate
    thread, and launches the overlay helper. For text modes (`dictate` and `literal`),
    once audio flows, the recorder owner thread starts one `ffmpeg` that encodes the
    growing WAV to WebM/Opus (32 kbps, speech mode) while you speak (a feeder thread
