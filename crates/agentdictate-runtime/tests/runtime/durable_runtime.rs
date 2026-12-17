@@ -1484,8 +1484,8 @@ fn startup_cleanup_keeps_audio_mode_wavs_for_24_hours_while_pruning_regular_orph
     let twenty_five_hours_ago = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
 
     let old_regular = recordings.join("dictation-old.wav");
-    let recent_audio = recordings.join("audio-recent.wav");
-    let expired_audio = recordings.join("audio-expired.wav");
+    let recent_audio = recordings.join("Voice Note.wav");
+    let expired_audio = recordings.join("Voice Note 2.wav");
 
     for (path, mtime) in [
         (&old_regular, two_hours_ago),
@@ -1521,7 +1521,7 @@ fn startup_cleanup_preserves_delivered_audio_mode_wav_while_recording_its_dictat
     let database_path = directory.path().join("agentdictate.db");
     let recordings = directory.path().join("recordings");
     std::fs::create_dir_all(&recordings).unwrap();
-    let audio_path = recordings.join("audio-delivered-crash.wav");
+    let audio_path = recordings.join("Voice Note.wav");
     std::fs::write(&audio_path, b"RIFFdelivered").unwrap();
 
     let mut runtime = Runtime::open(&database_path).unwrap();

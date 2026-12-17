@@ -135,7 +135,7 @@ including during Recovery.
   from before. To go back to the older version before then, quit AgentDictate and
   put the copy in place of `agentdictate.sqlite`.
 - For text modes, audio is deleted after the paste unless **Keep audio recordings**
-  is on. Audio-mode `.wav` files (`audio-*.wav`) stay on disk for at least 24 hours
+  is on. Audio-mode `.wav` files (`Voice Note*.wav`) stay on disk for at least 24 hours
   so pasted targets and **Paste last dictation** can read them. Unless **Keep audio
   recordings** is on, each daemon start deletes leftover text-mode recordings older
   than 1 hour and audio-mode recordings older than 24 hours that no job needs.

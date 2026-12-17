@@ -20,7 +20,7 @@ use crate::{Runtime, RuntimeError};
 
 /// Filename prefix for audio-mode recordings, which stay on disk for 24 hours
 /// so pasted targets and `paste-last` can read the file asynchronously.
-pub const AUDIO_RECORDING_PREFIX: &str = "audio-";
+pub const AUDIO_RECORDING_PREFIX: &str = "Voice Note";
 
 /// Recordings younger than this are never orphans: they may belong to a
 /// dictation that is still being written or cleaned up.
